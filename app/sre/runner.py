@@ -25,14 +25,14 @@ def run_rblox() -> RunResult:
             stderr=proc.stderr,
             duration_seconds=duration,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as e:
         duration = time.time() - start
         return RunResult(
             command=config.rblox_command,
             args=config.rblox_args,
             return_code=-1,
-            stdout="",
-            stderr="",
+            stdout=e.output or "",
+            stderr=e.stderr or "",
             duration_seconds=duration,
         )
     except FileNotFoundError:

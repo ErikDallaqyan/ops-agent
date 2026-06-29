@@ -12,6 +12,9 @@ class ActionType(str, Enum):
     SEARCH_BROWSER = "search_browser"
     WAIT = "wait"
     CHAT = "chat"
+    CALC = "calc"
+    RUN_REMOTE = "run_remote"
+    RUN_LOCAL = "run_local"
 
 
 @dataclass
@@ -26,6 +29,7 @@ class OrchestrationResult:
     actions: list[Action]
     success: bool
     error: Optional[str] = None
+    raw_response: Optional[str] = None
     timestamp: datetime = field(default_factory=datetime.now)
 
 

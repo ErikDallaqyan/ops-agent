@@ -1,7 +1,5 @@
-import json
-
 from app.config import config
-from app.llm import ask
+from app.llm import ask, parse_json_block
 from app.prompts import ANALYZER_SYSTEM_PROMPT, ANALYZER_USER_PROMPT
 from app.models import Analysis, RunResult
 
@@ -9,27 +7,15 @@ from app.models import Analysis, RunResult
 def _call_llm(output: str) -> str:
     return ask(
         model=config.core_model,
-        system=ANALYZER_SYSTEM_PROMPT,
-        user=ANALYZER_USER_PROMPT.format(output=output),
+        messages=[
+            {"role": "system", "content": ANALYZER_SYSTEM_PROMPT},
+            {"role": "user", "content": ANALYZER_USER_PROMPT.format(output=output)},
+        ],
     )
 
 
 def _parse_analysis(raw: str) -> Analysis:
-    raw = raw.strip()
-    if raw.startswith("```"):
-        raw = raw.strip("`")
-        if raw.startswith("json"):
-            raw = raw[4:]
-    raw = raw.strip()
-    brace = raw.find("{")
-    if brace == -1:
-        raise ValueError("No JSON object found")
-    raw = raw[brace:]
-    close = raw.rfind("}")
-    if close == -1:
-        raise ValueError("No closing brace found")
-    raw = raw[:close + 1]
-    data = json.loads(raw)
+    data = parse_json_block(raw)
     return Analysis(
         summary=data.get("summary", ""),
         failed_tests=data.get("failed_tests", []),
