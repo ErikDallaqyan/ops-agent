@@ -1,12 +1,24 @@
+import os
+import shutil
+import subprocess
 import threading
+import time
 
 from textual.app import App, ComposeResult
-from textual.widgets import RichLog, Input
+from textual.containers import Container, Horizontal
+from textual.widgets import RichLog, Input, Static
+from textual.events import MouseDown, MouseMove, MouseUp
 from textual.message import Message
+from textual.strip import Strip
+from rich.style import Style
+from rich.segment import Segment
 
-from app.models import Srerun, ActionType
-from app.orchestrator.interpreter import interpret
-from app.orchestrator.executor import execute
+from rich.markup import escape as rich_escape
+
+from app.config import config
+from app.models import Srerun
+from app.agent import stream_agent, SessionState
+from app.orchestrator.interpreter import is_tool_call, strip_shell_prompt
 from app.prompts import INTERPRETER_SYSTEM_PROMPT, ANALYZER_SYSTEM_PROMPT
 from app.sre.runner import run_rblox
 from app.sre.analyzer import analyze
@@ -14,11 +26,205 @@ from app.sre.logger import log_run
 
 DEMO_PREFIX = "demo:"
 CORE_PREFIX = "core:"
+VERSION = "v0.1.0"
+
+
+def word_wrap(text: str, width: int | None = None) -> str:
+    if width is None:
+        width = shutil.get_terminal_size().columns
+    width = max(width, 40)
+    lines = []
+    for paragraph in text.split("\n"):
+        words = paragraph.split(" ")
+        current = ""
+        line_count = 0
+        for word in words:
+            if len(current) + len(word) + (1 if current else 0) > width:
+                if current:
+                    prefix = " " if line_count > 0 else ""
+                    lines.append(prefix + current)
+                    line_count += 1
+                current = word
+            else:
+                current = (current + " " + word).strip()
+        if current:
+            prefix = " " if line_count > 0 else ""
+            lines.append(prefix + current)
+    return "\n".join(lines)
+
+
+class AutoCopyRichLog(RichLog):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._drag_start: int | None = None
+        self._drag_end: int | None = None
+
+    def _get_line_index(self, y: float) -> int:
+        return int(y) + int(self.scroll_y)
+
+    def _get_line_text(self, index: int) -> str:
+        if 0 <= index < len(self.lines):
+            return "".join(seg.text for seg in self.lines[index])
+        return ""
+
+    def _copy_pbcopy(self, text: str) -> None:
+        try:
+            subprocess.run(["pbcopy"], input=text, text=True, check=True)
+        except Exception:
+            pass
+
+    def render_line(self, y: int) -> Strip:
+        strip = super().render_line(y)
+        if self._drag_start is not None:
+            line_index = y + int(self.scroll_y)
+            start = min(self._drag_start, self._drag_end or self._drag_start)
+            end = max(self._drag_start, self._drag_end or self._drag_start)
+            if start <= line_index <= end:
+                new_segs = []
+                for seg in strip:
+                    new_style = (seg.style or Style()) + Style(bgcolor="#3355aa")
+                    new_segs.append(Segment(seg.text, new_style))
+                strip = Strip(new_segs, strip.cell_length)
+        return strip
+
+    def _on_mouse_down(self, event: MouseDown) -> None:
+        self._drag_start = self._get_line_index(event.y)
+        self._drag_end = self._drag_start
+        self.refresh()
+        event.stop()
+
+    def _on_mouse_move(self, event: MouseMove) -> None:
+        if self._drag_start is not None:
+            self._drag_end = self._get_line_index(event.y)
+            self.refresh()
+            event.stop()
+
+    def _on_mouse_up(self, event: MouseUp) -> None:
+        if self._drag_start is not None:
+            self._drag_end = self._get_line_index(event.y)
+            start = max(0, min(self._drag_start, self._drag_end))
+            end = min(len(self.lines) - 1, max(self._drag_start, self._drag_end))
+            if start <= end:
+                text = "\n".join(self._get_line_text(i) for i in range(start, end + 1))
+                if text.strip():
+                    self._copy_pbcopy(text)
+            self._drag_start = None
+            self._drag_end = None
+            self.refresh()
+        event.stop()
 
 
 class TuiApp(App):
     TITLE = "itsm-agent"
-    BINDINGS = []
+    BINDINGS = [
+        ("page_up", "scroll_up"),
+        ("page_down", "scroll_down"),
+        ("escape", "cancel_stream"),
+    ]
+
+    CSS = """
+    Screen {
+        background: #0d0d0d;
+        layout: vertical;
+    }
+    #log {
+        height: 1fr;
+        scrollbar-size: 0 0;
+        background: #0d0d0d;
+        margin: 0 4;
+    }
+    #footer {
+        height: auto;
+        width: 100%;
+        padding: 0 12 1 12;
+    }
+    #input-container {
+        background: #1a1a1a;
+        border-left: thick #3366cc;
+        height: 4;
+    }
+    #input-container:focus-within {
+        border-left: thick #5599ff;
+    }
+    #input {
+        background: #1a1a1a;
+        border: none;
+        color: #e0e0e0;
+        padding: 0 2;
+        text-style: bold;
+    }
+    #status-row {
+        height: 1;
+        padding: 0 2;
+    }
+    #logo-line {
+        text-align: center;
+        color: #cccccc;
+        text-style: bold;
+        height: 4;
+        padding: 1 1;
+    }
+    #tip-line {
+        height: 1;
+        padding: 0 2;
+    }
+    #tip-bullet {
+        color: #ff8800;
+    }
+    #tip-label {
+        color: #ff8800;
+        text-style: bold;
+    }
+    #tip-text {
+        color: #cccccc;
+        text-style: bold;
+    }
+    #bottom-bar {
+        height: 1;
+        padding: 0 2;
+    }
+    #path {
+        color: #555555;
+        text-style: bold;
+    }
+    #version {
+        color: #555555;
+        text-style: bold;
+        text-align: right;
+    }
+
+    """
+
+    def compose(self) -> ComposeResult:
+        yield AutoCopyRichLog(id="log", highlight=True, markup=True)
+        with Container(id="footer"):
+            yield Static("[bold white]ITSM-AGENT[/bold white]", id="logo-line")
+            with Container(id="input-container"):
+                yield Input(id="input", placeholder="Ask anything... 'check disk space'")
+            yield Static(
+                f"[bold #3366cc]Build[/bold #3366cc] · [bold white]{config.demo_model}[/bold white] · [#666666]Ollama Local[/#666666]",
+                id="status-row",
+            )
+            with Horizontal(id="tip-line"):
+                yield Static("●", id="tip-bullet")
+                yield Static("  Tip  ", id="tip-label")
+                yield Static("Dangerous commands will ask for permission first", id="tip-text")
+            with Horizontal(id="bottom-bar"):
+                yield Static(os.getcwd(), id="path")
+                yield Static(VERSION, id="version")
+
+    def action_scroll_up(self) -> None:
+        self.query_one("#log", AutoCopyRichLog).scroll_up()
+
+    def action_scroll_down(self) -> None:
+        self.query_one("#log", AutoCopyRichLog).scroll_down()
+
+    def action_cancel_stream(self) -> None:
+        now = time.time()
+        if now - self._last_esc_time < 0.4:
+            self._session.cancel_requested.set()
+            self._log_write("[dim]Cancelling...[/dim]")
+        self._last_esc_time = now
 
     class ReEnable(Message):
         pass
@@ -27,35 +233,58 @@ class TuiApp(App):
         super().__init__()
         self._history: list[dict] = []
         self._history_lock = threading.Lock()
+        self._log_buffer: list[str] = []
+        self._wrap_width: int = shutil.get_terminal_size().columns
+        self._session = SessionState()
+        self._last_esc_time: float = 0.0
 
-    CSS = """
-    Screen {
-        layout: vertical;
-    }
-    RichLog {
-        height: 1fr;
-    }
-    Input {
-        dock: bottom;
-    }
-    """
+    MAX_LOG_LINES = 200
 
-    def compose(self) -> ComposeResult:
-        yield RichLog(id="log", highlight=True, markup=True)
-        yield Input(id="input", placeholder="<command> | core: | help | exit")
+    def _log_write(self, text: str) -> None:
+        self._log_buffer.append(text)
+        if len(self._log_buffer) > self.MAX_LOG_LINES:
+            self._log_buffer.pop(0)
+        log = self.query_one("#log", AutoCopyRichLog)
+        log.write(text)
+
+    def _stream_update(self, text: str) -> None:
+        if is_tool_call(text):
+            return
+        log = self.query_one("#log", AutoCopyRichLog)
+        log.clear()
+        for line in self._log_buffer:
+            log.write(line)
+        log.write(f"[#444444]{rich_escape(word_wrap(text, self._wrap_width))}[/#444444]")
+
+    def _stream_finalize(self, text: str) -> None:
+        if is_tool_call(text):
+            return
+        wrapped = rich_escape(word_wrap(text, self._wrap_width))
+        wrapped_marked = f"[bold white]{wrapped}[/bold white]"
+        self._log_buffer.append(wrapped_marked)
+        if len(self._log_buffer) > self.MAX_LOG_LINES:
+            self._log_buffer.pop(0)
+        log = self.query_one("#log", AutoCopyRichLog)
+        log.clear()
+        for line in self._log_buffer:
+            log.write(line)
 
     def on_mount(self) -> None:
-        log = self.query_one("#log", RichLog)
         self.query_one("#input", Input).focus()
-        log.write("[bold]itsm-agent[/bold]")
-        log.write("")
-        log.write("[bold]Commands:[/bold]")
-        log.write("  <anything>         Run PC orchestration via LLM")
-        log.write(f"  {CORE_PREFIX}              Run rblox + analyze")
-        log.write("  prompt             Show LLM prompts")
-        log.write("  help               Show this")
-        log.write("  exit               Quit")
-        log.write("")
+        self._update_wrap_width()
+
+    def on_resize(self) -> None:
+        self._update_wrap_width()
+
+    def _update_wrap_width(self) -> None:
+        try:
+            log = self.query_one("#log", AutoCopyRichLog)
+            w = log.size.width
+            if w and w > 0:
+                self._wrap_width = w
+        except Exception:
+            self._wrap_width = shutil.get_terminal_size().columns
+        self._wrap_width = max(self._wrap_width, 40)
 
     def on_tui_app_re_enable(self, event: ReEnable) -> None:
         inp = self.query_one("#input", Input)
@@ -70,141 +299,157 @@ class TuiApp(App):
         if not line:
             return
 
-        log = self.query_one("#log", RichLog)
-        log.write(f"> {line}")
+        self._log_write(f"[dim]> {rich_escape(line)}[/dim]")
 
         if line == "exit":
             self.exit()
         elif line == "prompt":
-            log.write("[bold]INTERPRETER SYSTEM PROMPT:[/bold]")
-            log.write(INTERPRETER_SYSTEM_PROMPT)
-            log.write("[bold]ANALYZER SYSTEM PROMPT:[/bold]")
-            log.write(ANALYZER_SYSTEM_PROMPT)
+            self._log_write("[bold]INTERPRETER SYSTEM PROMPT:[/bold]")
+            self._log_write(rich_escape(INTERPRETER_SYSTEM_PROMPT))
+            self._log_write("[bold]ANALYZER SYSTEM PROMPT:[/bold]")
+            self._log_write(rich_escape(ANALYZER_SYSTEM_PROMPT))
         elif line == "help":
-            log.write("  <command>        PC control")
-            log.write(f"  {CORE_PREFIX}            Run rblox + analyze")
-            log.write("  help             This")
-            log.write("  exit             Quit")
+            self._log_write(r"  [dim]\<command\>        PC control[/dim]")
+            self._log_write(f"  [dim]{rich_escape(CORE_PREFIX)}            Run rblox + analyze[/dim]")
+            self._log_write("  [dim]help             This[/dim]")
+            self._log_write("  [dim]exit             Quit[/dim]")
+        elif line == "clear":
+            self._log_buffer.clear()
+            self.query_one("#log", AutoCopyRichLog).clear()
         elif line.startswith(DEMO_PREFIX):
-            log.write("[dim]Processing...[/dim]")
+            self._session.cancel_requested.clear()
             input_widget.disabled = True
             input_widget.focus()
-            threading.Thread(target=self._handle_demo, args=(line, log, self._history), daemon=True).start()
+            threading.Thread(target=self._handle_demo, args=(line, self._history), daemon=True).start()
         elif line.startswith(CORE_PREFIX):
-            log.write("[dim]Processing...[/dim]")
             input_widget.disabled = True
             input_widget.focus()
-            threading.Thread(target=self._handle_core, args=(log,), daemon=True).start()
+            threading.Thread(target=self._handle_core, args=(), daemon=True).start()
         else:
-            log.write("[dim]Processing...[/dim]")
+            self._session.cancel_requested.clear()
             input_widget.disabled = True
             input_widget.focus()
-            threading.Thread(target=self._handle_demo, args=(f"{DEMO_PREFIX} {line}", log, self._history), daemon=True).start()
+            threading.Thread(target=self._handle_demo, args=(f"{DEMO_PREFIX} {line}", self._history), daemon=True).start()
 
-    def _handle_demo(self, command: str, log: RichLog, history: list[dict]) -> None:
+    def _handle_demo(self, command: str, history: list[dict]) -> None:
         try:
-            self._run_demo(command, log, history)
+            self._run_demo(command, history)
         except Exception as e:
-            self.call_from_thread(log.write, f"[bold red]CRASHED:[/bold red] {e}")
+            self.call_from_thread(self._log_write, f"[bold red]CRASHED:[/bold red] {rich_escape(str(e))}")
         finally:
             self.post_message(self.ReEnable())
 
-    def _run_demo(self, command: str, log: RichLog, history: list[dict]) -> None:
+    def _run_demo(self, command: str, history: list[dict]) -> None:
         original_cmd = command[len(DEMO_PREFIX):].strip()
         max_retries = 3
 
         for attempt in range(max_retries):
-            cmd = original_cmd if attempt == 0 else (
-                f"The original command was: '{original_cmd}'. "
-                f"The following actions failed: {errors}. "
-                "Please suggest corrected or alternative actions."
-            )
-            with self._history_lock:
-                result = interpret(cmd, history)
+            cmd = original_cmd
 
-            if not result.success:
-                self.call_from_thread(log.write, f"[bold red]FAILED:[/bold red] {result.error}")
-                return
+            result = None
+            tool_outputs = []
+            chat_tokens = []
+            error = None
+            last_stream_update = 0.0
 
-            with self._history_lock:
-                if result.raw_response:
-                    history.append({"role": "user", "content": cmd})
-                    history.append({"role": "assistant", "content": result.raw_response})
+            for event_type, data in stream_agent(cmd, history, self._session):
+                if event_type == "token":
+                    chat_tokens.append(data)
+                    now = time.time()
+                    if now - last_stream_update > 0.03:
+                        self.call_from_thread(self._stream_update, "".join(chat_tokens))
+                        last_stream_update = now
+                elif event_type == "tool_output":
+                    tool_outputs.append(data)
+                    display = data
+                    lines = display.split("\n")
+                    if len(lines) > 20:
+                        display = "\n".join(lines[:20]) + f"\n[dim]... {len(lines) - 20} more lines[/dim]"
+                    if len(display) > 1000:
+                        display = display[:1000] + "..."
+                    self.call_from_thread(self._log_write,
+                        f"[bold green]{rich_escape(word_wrap(display, self._wrap_width))}[/bold green]")
+                elif event_type == "error":
+                    error = data
+                elif event_type == "done":
+                    result = data
 
-            for action in result.actions:
-                if action.type == ActionType.CHAT:
-                    self.call_from_thread(log.write, f"[bold white]{action.target}[/bold white]")
-
-            successes, errors = execute(result)
-
-            for s in successes:
-                if s.startswith("calc:"):
+            if result is None or error:
+                if error:
+                    self.call_from_thread(self._log_write,
+                        f"[bold red]FAILED:[/bold red] {rich_escape(word_wrap(error, self._wrap_width))}")
+                if chat_tokens or tool_outputs:
+                    break
+                if attempt < max_retries - 1:
                     continue
-                display = s.split(": ", 1)[-1] if ": " in s else s
-                lines = display.split("\n")
-                if len(lines) > 20:
-                    display = "\n".join(lines[:20]) + f"\n[dim]... {len(lines) - 20} more lines[/dim]"
-                if len(display) > 1000:
-                    display = display[:1000] + "..."
-                self.call_from_thread(log.write, f"[bold green]{display}[/bold green]")
+
+            chat_response = "".join(chat_tokens).strip()
+            cleaned_chat = ""
+            if chat_response:
+                if not is_tool_call(chat_response):
+                    chat_response = strip_shell_prompt(chat_response)
+                    cleaned_chat = chat_response
+                    if chat_response:
+                        self.call_from_thread(self._stream_finalize, chat_response)
+                else:
+                    cleaned_chat = "(tool output, no chat response)"
+            elif tool_outputs:
+                cleaned_chat = "(tool output, no chat response)"
 
             with self._history_lock:
-                result_parts = []
-                if successes:
-                    result_parts.extend(successes)
-                if errors:
-                    result_parts.append(f"ERRORS: {'; '.join(errors)}")
-                if result_parts:
-                    history.append({"role": "system", "content": "\n".join(result_parts)})
+                if result:
+                    history.append({"role": "user", "content": cmd})
+                    history.append({"role": "assistant", "content": cleaned_chat or "(no response)"})
+                    if result.tool_outputs:
+                        parts = []
+                        for output in result.tool_outputs:
+                            if len(output) > 1000:
+                                output = output[:1000] + "\n[truncated]"
+                            parts.append(f"tool_output:\n{output}")
+                        history.append({"role": "system", "content": "\n".join(parts)})
+                    max_history = 30
+                    if len(history) > max_history:
+                        history[:] = history[-max_history:]
 
-            if not result.actions and not errors and result.raw_response:
-                raw = result.raw_response.strip()
-                if raw.startswith("{") or raw.startswith("["):
-                    pass
-                else:
-                    self.call_from_thread(log.write, f"[bold white]{raw}[/bold white]")
+            break
+        else:
+            self.call_from_thread(self._log_write, f"[red]Could not complete after {max_retries} attempts.[/red]")
 
-            for err in errors:
-                self.call_from_thread(log.write, f"[bold red]FAILED:[/bold red] {err}")
-
-            if not errors:
-                return
-            if attempt < max_retries - 1:
-                self.call_from_thread(log.write, f"[yellow]Retry {attempt + 1}/{max_retries - 1}[/yellow]")
-
-        self.call_from_thread(log.write, f"[red]Could not complete after {max_retries} attempts.[/red]")
-
-    def _handle_core(self, log: RichLog) -> None:
+    def _handle_core(self) -> None:
         try:
-            self._run_core(log)
+            self._run_core()
         except Exception as e:
-            self.call_from_thread(log.write, f"[bold red]CRASHED:[/bold red] {e}")
+            self.call_from_thread(self._log_write, f"[bold red]CRASHED:[/bold red] {rich_escape(str(e))}")
         finally:
             self.post_message(self.ReEnable())
 
-    def _run_core(self, log: RichLog) -> None:
-        self.call_from_thread(log.write, "[yellow]Running rblox...[/yellow]")
+    def _run_core(self) -> None:
+        self.call_from_thread(self._log_write, "[yellow]Running rblox...[/yellow]")
 
         run = run_rblox()
-        self.call_from_thread(log.write, f"rblox finished (exit={run.return_code}, {run.duration_seconds:.1f}s)")
+        self.call_from_thread(self._log_write,
+            f"rblox finished (exit={run.return_code}, {run.duration_seconds:.1f}s)")
 
         analysis = analyze(run)
         srerun = Srerun(run=run, analysis=analysis)
         path = log_run(srerun)
-        self.call_from_thread(log.write, f"Logged to: {path}")
+        self.call_from_thread(self._log_write, f"Logged to: {rich_escape(path)}")
 
         if analysis:
-            self.call_from_thread(log.write, f"Summary: {analysis.summary}")
+            self.call_from_thread(self._log_write, f"Summary: {rich_escape(analysis.summary)}")
             if analysis.failed_tests:
-                self.call_from_thread(log.write, f"[red]Failed: {', '.join(analysis.failed_tests)}[/red]")
+                self.call_from_thread(self._log_write,
+                    f"[red]Failed: {rich_escape(', '.join(analysis.failed_tests))}[/red]")
             if analysis.failure_reasons:
-                self.call_from_thread(log.write, f"[red]Reasons: {', '.join(analysis.failure_reasons)}[/red]")
+                self.call_from_thread(self._log_write,
+                    f"[red]Reasons: {rich_escape(', '.join(analysis.failure_reasons))}[/red]")
             if analysis.investigation_steps:
-                self.call_from_thread(log.write, f"[yellow]Investigate: {', '.join(analysis.investigation_steps)}[/yellow]")
-            self.call_from_thread(log.write, f"Passed: {'[green]Yes[/green]' if analysis.passed else '[red]No[/red]'}")
+                self.call_from_thread(self._log_write,
+                    f"[yellow]Investigate: {rich_escape(', '.join(analysis.investigation_steps))}[/yellow]")
+            self.call_from_thread(self._log_write, f"Passed: {'[green]Yes[/green]' if analysis.passed else '[red]No[/red]'}")
         else:
-            self.call_from_thread(log.write, "[red]Analysis failed or returned no data.[/red]")
+            self.call_from_thread(self._log_write, "[red]Analysis failed or returned no data.[/red]")
 
 
 def run_tui() -> None:
-    TuiApp().run(mouse=False)
+    TuiApp().run()

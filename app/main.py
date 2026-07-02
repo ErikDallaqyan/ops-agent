@@ -1,7 +1,7 @@
 from app.models import Srerun, ActionType
-from app.orchestrator.interpreter import interpret
-from app.orchestrator.executor import execute
+from app.orchestrator.interpreter import interpret, is_tool_call, strip_shell_prompt
 from app.prompts import INTERPRETER_SYSTEM_PROMPT, ANALYZER_SYSTEM_PROMPT
+from app.agent import SessionState
 from app.sre.runner import run_rblox
 from app.sre.analyzer import analyze
 from app.sre.logger import log_run
@@ -12,65 +12,61 @@ DEMO_PREFIX = "demo:"
 CORE_PREFIX = "core:"
 
 
-def handle_demo(command: str, history: list[dict] | None = None) -> None:
+def handle_demo(command: str, history: list[dict] | None = None,
+                session: SessionState | None = None) -> None:
     original_cmd = command[len(DEMO_PREFIX):].strip()
     max_retries = 3
 
     for attempt in range(max_retries):
-        cmd = original_cmd if attempt == 0 else (
-            f"The original command was: '{original_cmd}'. "
-            f"The following actions failed: {errors}. "
-            "Please suggest corrected or alternative actions."
-        )
+        cmd = original_cmd
         with Spinner():
-            result = interpret(cmd, history)
+            result = interpret(cmd, history, session)
         if not result.success:
+            if result.raw_response:
+                print(f"  {result.error}")
+                break
             print(f"  {result.error}")
-            return
+            if attempt < max_retries - 1:
+                continue
 
         if history is not None and result.raw_response:
             history.append({"role": "user", "content": cmd})
             history.append({"role": "assistant", "content": result.raw_response})
 
-        for action in result.actions:
-            if action.type == ActionType.CHAT:
-                print(f"  {action.target}")
-
-        successes, errors = execute(result)
-
-        for s in successes:
-            display = s.split(": ", 1)[-1] if ": " in s else s
-            if len(display) > 1000:
-                display = display[:1000] + "..."
+        for output in result.tool_outputs:
+            display = output[:1000] + "..." if len(output) > 1000 else output
             print(f"  {display}")
 
-        if history is not None:
-            result_parts = []
-            if successes:
-                result_parts.extend(successes)
-            if errors:
-                result_parts.append(f"ERRORS: {'; '.join(errors)}")
-            if result_parts:
-                history.append({"role": "system", "content": "\n".join(result_parts)})
+        for action in result.actions:
+            if action.type == ActionType.CHAT:
+                clean = strip_shell_prompt(action.target)
+                if clean:
+                    print(f"  {clean}")
 
-        if not result.actions and not errors and result.raw_response:
+        if history is not None and result.tool_outputs:
+            parts = []
+            for output in result.tool_outputs:
+                if len(output) > 1000:
+                    output = output[:1000] + "\n[truncated]"
+                parts.append(f"tool_output:\n{output}")
+            history.append({"role": "system", "content": "\n".join(parts)})
+            if len(history) > 30:
+                history[:] = history[-30:]
+
+        if not result.actions and not result.tool_outputs and result.raw_response:
             raw = result.raw_response.strip()
-            if not (raw.startswith("{") or raw.startswith("[")):
-                print(f"  {raw}")
+            if not is_tool_call(raw):
+                raw = strip_shell_prompt(raw)
+                if raw:
+                    print(f"  {raw}")
 
-        for err in errors:
-            print(f"  Failed: {err}")
-
-        if not errors:
-            return
-        if attempt < max_retries - 1:
-            print(f"  Retrying... ({attempt + 1}/{max_retries - 1})")
-
-    print(f"  Could not complete after {max_retries} attempts.")
+        break
+    else:
+        print(f"  Could not complete after {max_retries} attempts.")
 
 
 def handle_core() -> None:
-    print(f"\n  Running rblox...")
+    print("\n  Running rblox...")
     run = run_rblox()
     print(f"  rblox finished (exit={run.return_code}, {run.duration_seconds:.1f}s)")
 
@@ -82,23 +78,23 @@ def handle_core() -> None:
     print(f"  Logged to: {path}")
 
     if analysis:
-        print(f"\n  Analysis:")
+        print("\n  Analysis:")
         print(f"    Summary: {analysis.summary}")
         if analysis.failed_tests:
-            print(f"    Failed tests:")
+            print("    Failed tests:")
             for t in analysis.failed_tests:
                 print(f"      - {t}")
         if analysis.failure_reasons:
-            print(f"    Reasons:")
+            print("    Reasons:")
             for r in analysis.failure_reasons:
                 print(f"      - {r}")
         if analysis.investigation_steps:
-            print(f"    Investigate:")
+            print("    Investigate:")
             for s in analysis.investigation_steps:
                 print(f"      - {s}")
         print(f"    Passed: {'Yes' if analysis.passed else 'No'}")
     else:
-        print(f"  Analysis failed or returned no data.")
+        print("  Analysis failed or returned no data.")
 
 
 def print_help() -> None:
@@ -126,6 +122,7 @@ def main() -> None:
     print()
 
     history: list[dict] = []
+    session = SessionState()
 
     while True:
         try:
@@ -144,11 +141,11 @@ def main() -> None:
         elif line == "prompt":
             print_prompts()
         elif line.startswith(DEMO_PREFIX):
-            handle_demo(line, history)
+            handle_demo(line, history, session)
         elif line.startswith(CORE_PREFIX):
             handle_core()
         else:
-            handle_demo(f"{DEMO_PREFIX} {line}", history)
+            handle_demo(f"{DEMO_PREFIX} {line}", history, session)
 
 
 if __name__ == "__main__":

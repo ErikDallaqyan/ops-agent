@@ -24,7 +24,25 @@ _ALLOWED_FUNCS = {
 }
 
 
+_MAX_RECURSION_DEPTH = 50
+_eval_depth = 0
+
+
 def _eval_node(node: ast.AST) -> float:
+    global _eval_depth
+    _eval_depth += 1
+    if _eval_depth > _MAX_RECURSION_DEPTH:
+        _eval_depth = 0
+        raise ValueError("Expression too deeply nested")
+    try:
+        return _eval_node_impl(node)
+    finally:
+        _eval_depth -= 1
+        if _eval_depth < 0:
+            _eval_depth = 0
+
+
+def _eval_node_impl(node: ast.AST) -> float:
     if isinstance(node, ast.Expression):
         return _eval_node(node.body)
     if isinstance(node, ast.Constant):
@@ -46,11 +64,19 @@ def _eval_node(node: ast.AST) -> float:
         if func_name is None or func_name not in _ALLOWED_FUNCS:
             raise ValueError(f"Unsupported function: {func_name}")
         args = [_eval_node(arg) for arg in node.args]
-        return _ALLOWED_FUNCS[func_name](*args)
-    raise ValueError(f"Unsupported syntax: {type(node).__name__}")
+        kwargs = {kw.arg: _eval_node(kw.value) for kw in node.keywords}
+        return _ALLOWED_FUNCS[func_name](*args, **kwargs)
+    if isinstance(node, ast.Compare):
+        raise ValueError(
+            "calc does not support comparisons (>, <, ==, etc.). "
+            "Use calc only for arithmetic. Do comparisons in your own reasoning."
+        )
+    raise ValueError(f"calc does not support {type(node).__name__}. Use arithmetic only (+, -, *, /, etc.).")
 
 
 def calculate(expression: str) -> str:
+    global _eval_depth
+    _eval_depth = 0
     try:
         tree = ast.parse(expression.strip(), mode="eval")
         result = _eval_node(tree)

@@ -1,12 +1,11 @@
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Optional
 
 
 class ActionType(str, Enum):
     OPEN_APP = "open_app"
-    CLICK = "click"
     TYPE = "type"
     PRESS = "press"
     SEARCH_BROWSER = "search_browser"
@@ -30,7 +29,8 @@ class OrchestrationResult:
     success: bool
     error: Optional[str] = None
     raw_response: Optional[str] = None
-    timestamp: datetime = field(default_factory=datetime.now)
+    tool_outputs: list[str] = field(default_factory=list)
+    timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 @dataclass
@@ -41,7 +41,7 @@ class RunResult:
     stdout: str
     stderr: str
     duration_seconds: float
-    timestamp: datetime = field(default_factory=datetime.now)
+    timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 @dataclass
@@ -52,11 +52,11 @@ class Analysis:
     investigation_steps: list[str]
     raw_analysis: str
     passed: bool
-    timestamp: datetime = field(default_factory=datetime.now)
+    timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 @dataclass
 class Srerun:
     run: RunResult
     analysis: Optional[Analysis] = None
-    timestamp: datetime = field(default_factory=datetime.now)
+    timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))

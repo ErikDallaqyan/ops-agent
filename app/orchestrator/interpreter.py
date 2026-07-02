@@ -1,48 +1,105 @@
-from pathlib import Path
+import re
 
-from app.config import config
-from app.llm import ask, parse_json_block
-from app.prompts import INTERPRETER_SYSTEM_PROMPT
+from langchain_core.messages import AIMessage, ToolMessage
+
+from app.agent import run_agent, SessionState
 from app.models import Action, ActionType, OrchestrationResult
 
 
-def _call_llm(command: str, history: list[dict] | None = None) -> str:
-    system_prompt = INTERPRETER_SYSTEM_PROMPT.replace("{home}", str(Path.home()))
-    messages = [{"role": "system", "content": system_prompt}]
-    if history:
-        messages.extend(history)
-    messages.append({"role": "user", "content": command})
-    return ask(
-        model=config.demo_model,
-        messages=messages,
-    )
+_TOOL_NAMES = "|".join([
+    "run_local", "confirm", "run_remote",
+    "calc", "open_app", "search_browser",
+    "type", "press", "wait",
+])
+
+_TOOL_CALL_RE = re.compile(
+    r'(?:'
+    r'["\']name["\']\s*:\s*["\'](?:' + _TOOL_NAMES + r')["\']'
+    r'|__arg\d+\s*='
+    r'|\b(?:' + _TOOL_NAMES + r')\s*\(\s*["\']'
+    r'|^[a-z_]+\s+__arg\d+'
+    r'|^Action\b.*?:|^Action\s+Input\b.*?:'
+    r'|<function=\w+>.*?</function>'
+    r'|</?tool_call>'
+    r'|</?parameter>'
+    r')',
+    re.MULTILINE | re.DOTALL,
+)
+
+_TOOL_TAG_STRIP_RE = re.compile(
+    r'\s*<function=\w+>.*?</function>\s*|\s*</?tool_call>\s*|\s*</?parameter[^>]*>\s*',
+    re.DOTALL,
+)
+
+_SPACE_COLLAPSE_RE = re.compile(r'  +')
+
+_SHELL_PROMPT_RE = re.compile(
+    r'\n[\w@:~/.\-]+(?:\s+[\w@:~/.\-]+)?[\$#%]\s*$',
+)
 
 
-def _parse_actions(raw: str) -> list[Action]:
-    data = parse_json_block(raw)
-    if isinstance(data, dict):
-        data = data.get("actions", [])
+def strip_shell_prompt(text: str) -> str:
+    text = text.rstrip()
+    text = _SHELL_PROMPT_RE.sub('', text)
+    return text.strip()
+
+
+def strip_tool_call_tags(text: str) -> str:
+    text = _TOOL_TAG_STRIP_RE.sub(' ', text)
+    text = _SPACE_COLLAPSE_RE.sub(' ', text)
+    return text
+
+
+def is_tool_call(content: str) -> bool:
+    return bool(_TOOL_CALL_RE.search(content))
+
+
+def _extract_from_messages(messages: list) -> tuple[list[Action], list[str]]:
+    tool_outputs = []
+    final_chat = None
+    for msg in messages:
+        if isinstance(msg, ToolMessage):
+            tool_outputs.append(msg.content)
+        elif isinstance(msg, AIMessage) and msg.content:
+            tc = getattr(msg, "tool_calls", None) or []
+            cleaned = strip_tool_call_tags(msg.content)
+            if not tc and cleaned:
+                final_chat = cleaned
     actions = []
-    for item in data:
-        try:
-            action_type = ActionType(item["type"])
-        except ValueError:
-            raise ValueError(f"Unknown action type '{item.get('type')}' — valid types: {[t.value for t in ActionType]}")
-        target = item.get("target", "")
-        actions.append(Action(type=action_type, target=target))
-    return actions
+    if final_chat:
+        actions.append(Action(type=ActionType.CHAT, target=final_chat))
+    elif tool_outputs:
+        actions.append(Action(type=ActionType.CHAT, target="(tool output, no chat response)"))
+    return actions, tool_outputs
 
 
-def interpret(command: str, history: list[dict] | None = None) -> OrchestrationResult:
+def interpret(command: str, history: list[dict] | None = None,
+              session: SessionState | None = None) -> OrchestrationResult:
     try:
-        raw = _call_llm(command, history)
-        try:
-            actions = _parse_actions(raw)
-        except Exception:
-            if raw.strip().startswith(("{", "[")):
-                actions = []
-            else:
-                actions = [Action(type=ActionType.CHAT, target=raw)]
-        return OrchestrationResult(command=command, actions=actions, success=True, raw_response=raw)
+        result = run_agent(command, history, session)
+        messages = result.get("messages", [])
+        actions, tool_outputs = _extract_from_messages(messages)
+        chat_text = actions[0].target if actions else ""
+        if not actions and not tool_outputs:
+            return OrchestrationResult(
+                command=command,
+                actions=[],
+                success=True,
+                raw_response="",
+                tool_outputs=[],
+            )
+        return OrchestrationResult(
+            command=command,
+            actions=actions,
+            success=True,
+            raw_response=chat_text,
+            tool_outputs=tool_outputs,
+        )
     except Exception as e:
-        return OrchestrationResult(command=command, actions=[], success=False, error=f"[{type(e).__name__}] {e}")
+        return OrchestrationResult(
+            command=command,
+            actions=[],
+            success=False,
+            error=f"[{type(e).__name__}] {e}",
+            raw_response=str(e),
+        )

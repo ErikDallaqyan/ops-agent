@@ -1,3 +1,10 @@
 __pycache__/
 *.pyc
 app/logs/
+.env
+venv/
+.idea/
+*.egg-info/
+dist/
+build/
+*.zip
