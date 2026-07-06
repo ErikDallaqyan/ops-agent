@@ -10,6 +10,9 @@ _TOOL_NAMES = "|".join([
     "run_local", "confirm", "run_remote",
     "calc", "open_app", "search_browser",
     "type", "press", "wait",
+    "get_current_date", "get_disk_usage", "get_uptime",
+    "list_home_files", "get_username", "get_shell",
+    "get_top_processes", "get_memory_usage",
 ])
 
 _TOOL_CALL_RE = re.compile(

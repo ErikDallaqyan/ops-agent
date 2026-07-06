@@ -541,7 +541,87 @@ def _make_tools(session: SessionState) -> list[Tool]:
         session.pending_is_remote = False
         return "Cancelled."
 
+    def tool_get_current_date() -> str:
+        return _execute_local_safe("date")
+
+    def tool_get_disk_usage() -> str:
+        return _execute_local_safe("df -h /")
+
+    def tool_get_uptime() -> str:
+        return _execute_local_safe("uptime")
+
+    def tool_list_home_files() -> str:
+        return _execute_local_safe("ls -1 ~")
+
+    def tool_get_username() -> str:
+        return _execute_local_safe("whoami")
+
+    def tool_get_shell() -> str:
+        return _execute_local_safe("echo $SHELL")
+
+    def tool_get_top_processes() -> str:
+        return _execute_local_safe("ps -eo pid,%cpu,%mem,comm -r | head -4")
+
+    def tool_get_memory_usage() -> str:
+        return _execute_local_safe("vm_stat")
+
     return [
+        StructuredTool(
+            name="get_current_date",
+            func=tool_get_current_date,
+            description="Get the exact current date and time on this machine. "
+                        "Use this instead of run_local when the user asks for the date, time, or current timestamp.",
+            args_schema=_ConfirmInput,
+        ),
+        StructuredTool(
+            name="get_disk_usage",
+            func=tool_get_disk_usage,
+            description="Get disk space usage on this machine (total, used, available). "
+                        "Use this instead of run_local when the user asks about disk space, free space, or storage.",
+            args_schema=_ConfirmInput,
+        ),
+        StructuredTool(
+            name="get_uptime",
+            func=tool_get_uptime,
+            description="Get how long this machine has been running. "
+                        "Use this instead of run_local when the user asks for uptime or system running time.",
+            args_schema=_ConfirmInput,
+        ),
+        StructuredTool(
+            name="list_home_files",
+            func=tool_list_home_files,
+            description="List files and directories in the user's home directory. "
+                        "Use this instead of run_local when the user asks to list files in their home.",
+            args_schema=_ConfirmInput,
+        ),
+        StructuredTool(
+            name="get_username",
+            func=tool_get_username,
+            description="Get the current username on this machine. "
+                        "Use this instead of run_local when the user asks who they are.",
+            args_schema=_ConfirmInput,
+        ),
+        StructuredTool(
+            name="get_shell",
+            func=tool_get_shell,
+            description="Get the current shell (e.g. /bin/zsh, /bin/bash). "
+                        "Use this instead of run_local when the user asks what shell they use.",
+            args_schema=_ConfirmInput,
+        ),
+        StructuredTool(
+            name="get_top_processes",
+            func=tool_get_top_processes,
+            description="Get the top processes by CPU usage on this machine. "
+                        "Use this instead of run_local when the user asks for top processes or CPU usage.",
+            args_schema=_ConfirmInput,
+        ),
+        StructuredTool(
+            name="get_memory_usage",
+            func=tool_get_memory_usage,
+            description="Get memory usage on this machine. "
+                        "Use this instead of run_local when the user asks about free RAM, memory, or vm_stat.",
+            args_schema=_ConfirmInput,
+        ),
         Tool(
             name="run_local",
             func=tool_run_local,
@@ -764,7 +844,10 @@ def stream_agent(command: str,
                                 return
             elif isinstance(chunk, ToolMessage):
                 content = chunk.content
-                if chunk.name in ("run_local", "run_remote"):
+                if chunk.name in ("run_local", "run_remote",
+                                   "get_current_date", "get_disk_usage", "get_uptime",
+                                   "list_home_files", "get_username", "get_shell",
+                                   "get_top_processes", "get_memory_usage"):
                     content = "[TOOL] " + content
                 tool_outputs.append(content)
                 yield ("tool_output", content)
