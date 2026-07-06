@@ -625,9 +625,7 @@ def _make_tools(session: SessionState) -> list[Tool]:
 # ── Agent builder (cached per session) ─────────────────────────────────────
 
 def build_agent(session: SessionState) -> Any:
-    """Build (or return cached) ReAct agent for *session*."""
-    if session._agent is not None:
-        return session._agent
+    """Build a ReAct agent for *session*."""
     llm = ChatOpenAI(
         model=config.demo_model,
         base_url=config.api_base,
