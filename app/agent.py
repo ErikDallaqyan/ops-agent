@@ -26,6 +26,7 @@ from collections import Counter
 from pydantic import BaseModel
 
 from langchain.agents import create_agent
+from langchain_core.messages import SystemMessage
 from langchain_core.tools import Tool, StructuredTool
 from langchain_openai import ChatOpenAI
 
@@ -108,6 +109,55 @@ _COMMON_COMMANDS = _DESTRUCTIVE_COMMANDS | _INTERPRETER_COMMANDS | frozenset({
 
 _MAX_WAIT_SECONDS = 60.0
 _MAX_RECURSION_DEPTH = 25
+
+_SYSTEM_INFO_COMMANDS = {
+    "top 3 processes": "ps -eo pid,%cpu,%mem,comm -r | head -4",
+    "top processes": "ps -eo pid,%cpu,%mem,comm -r | head -4",
+    "processes by cpu": "ps -eo pid,%cpu,%mem,comm -r | head -4",
+    "disk space": "df -h /",
+    "disk usage": "df -h /",
+    "free disk": "df -h /",
+    "current date": "date",
+    "date and time": "date",
+    "machine been running": "uptime",
+    "uptime": "uptime",
+    "list files": "ls -1 ~",
+    "my home directory": "ls -1 ~",
+    "my username": "whoami",
+    "what shell": "echo $SHELL",
+    "my shell": "echo $SHELL",
+    "how much ram": "vm_stat",
+    "ram is free": "vm_stat",
+    "free memory": "vm_stat",
+    "free ram": "vm_stat",
+}
+
+
+def _match_system_query(command: str) -> str | None:
+    lower = command.lower()
+    for pattern, shell_cmd in _SYSTEM_INFO_COMMANDS.items():
+        if pattern in lower:
+            return shell_cmd
+    return None
+
+
+def _auto_run_system_query(shell_cmd: str) -> str:
+    try:
+        proc = subprocess.run(
+            shell_cmd,
+            shell=True,
+            capture_output=True,
+            text=True,
+            timeout=config.local_command_timeout,
+        )
+        if proc.returncode != 0:
+            return f"(command failed: {proc.stderr.strip()})"
+        output = proc.stdout.strip()
+        return output if output else "(no output)"
+    except subprocess.TimeoutExpired:
+        return "(command timed out)"
+    except Exception as e:
+        return f"(error: {e})"
 
 
 _DOCKER_DESTRUCTIVE_SUBCOMMANDS = frozenset({
@@ -692,13 +742,18 @@ def run_agent(command: str,
         session = SessionState()
     agent = build_agent(session)
     messages = _build_messages(history, command)
+    if "remote" not in command.lower():
+        shell_cmd = _match_system_query(command)
+        if shell_cmd:
+            output = _auto_run_system_query(shell_cmd)
+            messages.insert(-1, SystemMessage(content=f"[auto-run] {shell_cmd}\n{output}"))
     return agent.invoke({"messages": messages})
 
 
 def stream_agent(command: str,
                  history: list[dict] | None = None,
                  session: SessionState | None = None):
-    from langchain_core.messages import AIMessageChunk, ToolMessage
+    from langchain_core.messages import AIMessageChunk, SystemMessage, ToolMessage
     from langchain_core.runnables.config import RunnableConfig
     from app.models import Action, ActionType, OrchestrationResult
     from app.orchestrator.interpreter import strip_tool_call_tags
@@ -708,6 +763,12 @@ def stream_agent(command: str,
     session.cancel_requested.clear()
     agent = build_agent(session)
     messages = _build_messages(history, command)
+
+    if "remote" not in command.lower():
+        shell_cmd = _match_system_query(command)
+        if shell_cmd:
+            output = _auto_run_system_query(shell_cmd)
+            messages.insert(-1, SystemMessage(content=f"[auto-run] {shell_cmd}\n{output}"))
 
     chat_tokens = []
     raw_tokens = []
