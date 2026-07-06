@@ -54,6 +54,9 @@ class Config:
     ssh_command_timeout: int = 30
 
     def __post_init__(self) -> None:
+        pass
+
+    def check_ssh_config(self) -> None:
         if (self.ssh_host and not self.ssh_user) or (self.ssh_user and not self.ssh_host):
             raise ValueError("Invalid SSH configuration: both ITSM_SSH_HOST and ITSM_SSH_USER must be set")
 

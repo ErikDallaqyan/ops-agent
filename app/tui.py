@@ -8,7 +8,6 @@ from textual.app import App, ComposeResult
 from textual.containers import Container, Horizontal
 from textual.widgets import RichLog, Input, Static
 from textual.events import MouseDown, MouseMove, MouseUp
-from textual.message import Message
 from textual.strip import Strip
 from rich.style import Style
 from rich.segment import Segment
@@ -226,8 +225,10 @@ class TuiApp(App):
             self._log_write("[dim]Cancelling...[/dim]")
         self._last_esc_time = now
 
-    class ReEnable(Message):
-        pass
+    def _reenable_input(self) -> None:
+        inp = self.query_one("#input", Input)
+        inp.disabled = False
+        inp.focus()
 
     def __init__(self) -> None:
         super().__init__()
@@ -237,8 +238,16 @@ class TuiApp(App):
         self._wrap_width: int = shutil.get_terminal_size().columns
         self._session = SessionState()
         self._last_esc_time: float = 0.0
+        self._last_chat: str = ""
+        self._busy = False
 
     MAX_LOG_LINES = 200
+
+    def _force_repaint(self) -> None:
+        try:
+            self.screen.refresh()
+        except Exception:
+            pass
 
     def _log_write(self, text: str) -> None:
         self._log_buffer.append(text)
@@ -246,6 +255,7 @@ class TuiApp(App):
             self._log_buffer.pop(0)
         log = self.query_one("#log", AutoCopyRichLog)
         log.write(text)
+        self._force_repaint()
 
     def _stream_update(self, text: str) -> None:
         if is_tool_call(text):
@@ -255,6 +265,7 @@ class TuiApp(App):
         for line in self._log_buffer:
             log.write(line)
         log.write(f"[#444444]{rich_escape(word_wrap(text, self._wrap_width))}[/#444444]")
+        self._force_repaint()
 
     def _stream_finalize(self, text: str) -> None:
         if is_tool_call(text):
@@ -268,6 +279,33 @@ class TuiApp(App):
         log.clear()
         for line in self._log_buffer:
             log.write(line)
+        self._force_repaint()
+
+    def _restore_status_row(self) -> None:
+        try:
+            self.query_one("#status-row", Static).update(
+                f"[bold #3366cc]Build[/bold #3366cc] · [bold white]{config.demo_model}[/bold white] · [#666666]Ollama Local[/#666666]"
+            )
+        except Exception:
+            pass
+        self._force_repaint()
+
+    def _set_progress(self, text: str) -> None:
+        try:
+            self.query_one("#status-row", Static).update(f"[yellow]{text}[/yellow]")
+        except Exception:
+            pass
+        self._force_repaint()
+
+    def _flush_and_reenable(self, chat: str | None) -> None:
+        self._restore_status_row()
+        if chat:
+            self._stream_finalize(chat)
+        self._session.processing.clear()
+        inp = self.query_one("#input", Input)
+        inp.disabled = False
+        inp.focus()
+        self._busy = False
 
     def on_mount(self) -> None:
         self.query_one("#input", Input).focus()
@@ -286,12 +324,10 @@ class TuiApp(App):
             self._wrap_width = shutil.get_terminal_size().columns
         self._wrap_width = max(self._wrap_width, 40)
 
-    def on_tui_app_re_enable(self, event: ReEnable) -> None:
-        inp = self.query_one("#input", Input)
-        inp.disabled = False
-        inp.focus()
-
     def on_input_submitted(self, event: Input.Submitted) -> None:
+        if self._busy:
+            return
+
         line = event.value.strip()
         input_widget = self.query_one("#input", Input)
         input_widget.value = ""
@@ -316,20 +352,30 @@ class TuiApp(App):
         elif line == "clear":
             self._log_buffer.clear()
             self.query_one("#log", AutoCopyRichLog).clear()
-        elif line.startswith(DEMO_PREFIX):
-            self._session.cancel_requested.clear()
-            input_widget.disabled = True
-            input_widget.focus()
-            threading.Thread(target=self._handle_demo, args=(line, self._history), daemon=True).start()
+            return
         elif line.startswith(CORE_PREFIX):
-            input_widget.disabled = True
-            input_widget.focus()
-            threading.Thread(target=self._handle_core, args=(), daemon=True).start()
-        else:
+            self._busy = True
             self._session.cancel_requested.clear()
+            self._session.processing.set()
             input_widget.disabled = True
-            input_widget.focus()
-            threading.Thread(target=self._handle_demo, args=(f"{DEMO_PREFIX} {line}", self._history), daemon=True).start()
+            self._set_progress("Processing...")
+            threading.Thread(target=self._handle_core, args=(), daemon=True).start()
+            return
+        elif line.startswith(DEMO_PREFIX):
+            self._busy = True
+            self._session.cancel_requested.clear()
+            self._session.processing.set()
+            input_widget.disabled = True
+            self._set_progress("Processing...")
+            threading.Thread(target=self._handle_demo, args=(line, self._history), daemon=True).start()
+            return
+
+        self._busy = True
+        self._session.cancel_requested.clear()
+        self._session.processing.set()
+        input_widget.disabled = True
+        self._set_progress("Processing...")
+        threading.Thread(target=self._handle_demo, args=(f"{DEMO_PREFIX} {line}", self._history), daemon=True).start()
 
     def _handle_demo(self, command: str, history: list[dict]) -> None:
         try:
@@ -337,7 +383,8 @@ class TuiApp(App):
         except Exception as e:
             self.call_from_thread(self._log_write, f"[bold red]CRASHED:[/bold red] {rich_escape(str(e))}")
         finally:
-            self.post_message(self.ReEnable())
+            chat = getattr(self, '_last_chat', None)
+            self.call_from_thread(self._flush_and_reenable, chat)
 
     def _run_demo(self, command: str, history: list[dict]) -> None:
         original_cmd = command[len(DEMO_PREFIX):].strip()
@@ -374,6 +421,19 @@ class TuiApp(App):
                 elif event_type == "done":
                     result = data
 
+            chat_response = "".join(chat_tokens).strip()
+            cleaned_chat = ""
+            if chat_response:
+                if not is_tool_call(chat_response):
+                    chat_response = strip_shell_prompt(chat_response)
+                    cleaned_chat = chat_response
+                else:
+                    cleaned_chat = "(tool output, no chat response)"
+            elif tool_outputs:
+                cleaned_chat = "(tool output, no chat response)"
+
+            self._last_chat = cleaned_chat
+
             if result is None or error:
                 if error:
                     self.call_from_thread(self._log_write,
@@ -382,19 +442,7 @@ class TuiApp(App):
                     break
                 if attempt < max_retries - 1:
                     continue
-
-            chat_response = "".join(chat_tokens).strip()
-            cleaned_chat = ""
-            if chat_response:
-                if not is_tool_call(chat_response):
-                    chat_response = strip_shell_prompt(chat_response)
-                    cleaned_chat = chat_response
-                    if chat_response:
-                        self.call_from_thread(self._stream_finalize, chat_response)
-                else:
-                    cleaned_chat = "(tool output, no chat response)"
-            elif tool_outputs:
-                cleaned_chat = "(tool output, no chat response)"
+                break
 
             with self._history_lock:
                 if result:
@@ -421,7 +469,7 @@ class TuiApp(App):
         except Exception as e:
             self.call_from_thread(self._log_write, f"[bold red]CRASHED:[/bold red] {rich_escape(str(e))}")
         finally:
-            self.post_message(self.ReEnable())
+            self.call_from_thread(self._flush_and_reenable, None)
 
     def _run_core(self) -> None:
         self.call_from_thread(self._log_write, "[yellow]Running rblox...[/yellow]")

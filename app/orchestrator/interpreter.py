@@ -34,7 +34,7 @@ _TOOL_TAG_STRIP_RE = re.compile(
 _SPACE_COLLAPSE_RE = re.compile(r'  +')
 
 _SHELL_PROMPT_RE = re.compile(
-    r'\n[\w@:~/.\-]+(?:\s+[\w@:~/.\-]+)?[\$#%]\s*$',
+    r'\n[\w@:~/.\-]+(?:\s+[\w@:~/.\-]+)?\s*[\$#%]\s*$',
 )
 
 

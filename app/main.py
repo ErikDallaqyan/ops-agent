@@ -22,12 +22,14 @@ def handle_demo(command: str, history: list[dict] | None = None,
         with Spinner():
             result = interpret(cmd, history, session)
         if not result.success:
-            if result.raw_response:
+            has_partial = bool(result.tool_outputs or (result.actions and any(a.type == ActionType.CHAT for a in result.actions)))
+            if result.raw_response or has_partial:
                 print(f"  {result.error}")
                 break
             print(f"  {result.error}")
             if attempt < max_retries - 1:
                 continue
+            break
 
         if history is not None and result.raw_response:
             history.append({"role": "user", "content": cmd})

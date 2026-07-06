@@ -53,6 +53,7 @@ class SessionState:
     last_typed_text: Optional[str] = None
     _agent: Any = None
     cancel_requested: threading.Event = field(default_factory=threading.Event)
+    processing: threading.Event = field(default_factory=threading.Event)
 
 
 # ── Command safety model (blocklist-based) ────────────────────────────────
@@ -67,6 +68,7 @@ _DESTRUCTIVE_COMMANDS = frozenset({
     "sudo", "doas", "kill", "pkill", "killall",
     "launchctl", "systemctl", "service",
     "docker", "podman",
+    "ssh", "scp", "rsync",
     "crontab", "mount", "umount",
     "passwd", "useradd", "userdel", "usermod",
     # Interpreters: running them in a pipe or with -c executes arbitrary code
@@ -102,7 +104,6 @@ _COMMON_COMMANDS = _DESTRUCTIVE_COMMANDS | _INTERPRETER_COMMANDS | frozenset({
     "git", "make",
     "apt", "apt-get", "dnf", "yum", "brew", "port", "pip", "pip3",
     "screen", "tmux", "nohup",
-    "ln", "dd", "truncate", "fdisk", "mkfs", "format",
 })
 
 _MAX_WAIT_SECONDS = 60.0
@@ -277,8 +278,6 @@ def _needs_confirmation(command: str) -> bool:
 
 def _looks_like_shell_command(text: str) -> bool:
     """Return True if *text* appears to reference a system command."""
-    if any(c in text for c in "|;&><`"):
-        return True
     try:
         parts = shlex.split(text)
     except ValueError:
@@ -387,28 +386,6 @@ def _make_tools(session: SessionState) -> list[Tool]:
 
         Uses ``shell=True`` to restore shell semantics (globbing, paths, variables).
         """
-        try:
-            proc = subprocess.run(
-                command,
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=config.local_command_timeout,
-            )
-            if proc.returncode != 0:
-                err = proc.stderr.strip() or f"Command failed (exit {proc.returncode})"
-                return f"Error: {err}"
-            output = proc.stdout.strip() or "(no output)"
-            if output.rstrip().endswith("..."):
-                output += "\n[WARNING: Output may be truncated.]"
-            return output
-        except subprocess.TimeoutExpired:
-            return "Error: command timed out"
-        except Exception as e:
-            return f"Error: {e}"
-
-    def _execute_local_shell(command: str) -> str:
-        """Run a command the user confirmed (may contain shell features)."""
         try:
             proc = subprocess.run(
                 command,
@@ -557,7 +534,7 @@ def _make_tools(session: SessionState) -> list[Tool]:
         session.pending_is_remote = False
         if is_remote:
             return _execute_remote(cmd)
-        return _execute_local_shell(cmd)
+        return _execute_local_safe(cmd)
 
     def tool_cancel() -> str:
         session.pending_command = None
@@ -743,7 +720,7 @@ def stream_agent(command: str,
     yielded_len = 0
 
     try:
-        for chunk, metadata in agent.stream(
+        for chunk, _ in agent.stream(
             {"messages": messages},
             config=RunnableConfig(recursion_limit=_MAX_RECURSION_DEPTH),
             stream_mode="messages",
