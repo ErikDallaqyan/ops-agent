@@ -109,6 +109,36 @@ _COMMON_COMMANDS = _DESTRUCTIVE_COMMANDS | _INTERPRETER_COMMANDS | frozenset({
 _MAX_WAIT_SECONDS = 60.0
 _MAX_RECURSION_DEPTH = 25
 
+_SYSTEM_QUERY_TOOL_MAP = {
+    "top 3 processes": "get_top_processes",
+    "top processes": "get_top_processes",
+    "processes by cpu": "get_top_processes",
+    "disk space": "get_disk_usage",
+    "disk usage": "get_disk_usage",
+    "free disk": "get_disk_usage",
+    "current date": "get_current_date",
+    "date and time": "get_current_date",
+    "what is the date": "get_current_date",
+    "machine been running": "get_uptime",
+    "how long has this": "get_uptime",
+    "list files": "list_home_files",
+    "my home directory": "list_home_files",
+    "my username": "get_username",
+    "what shell": "get_shell",
+    "my shell": "get_shell",
+    "how much ram": "get_memory_usage",
+    "ram is free": "get_memory_usage",
+    "free memory": "get_memory_usage",
+}
+
+
+def _match_system_query(command: str) -> str | None:
+    lower = command.lower()
+    for pattern, tool_name in _SYSTEM_QUERY_TOOL_MAP.items():
+        if pattern in lower:
+            return tool_name
+    return None
+
 
 _DOCKER_DESTRUCTIVE_SUBCOMMANDS = frozenset({
     "run", "rm", "rmi", "kill", "stop", "start", "restart",
@@ -770,15 +800,34 @@ def run_agent(command: str,
               session: SessionState | None = None) -> dict[str, Any]:
     if session is None:
         session = SessionState()
+    from langchain_core.messages import SystemMessage, ToolMessage
     agent = build_agent(session)
     messages = _build_messages(history, command)
-    return agent.invoke({"messages": messages})
+
+    suggested_tool = _match_system_query(command)
+    for attempt in range(2):
+        result = agent.invoke({"messages": messages})
+        if attempt == 0 and suggested_tool and "remote" not in command.lower():
+            result_msgs = result.get("messages", [])
+            tool_was_called = any(
+                isinstance(m, ToolMessage) for m in result_msgs
+            )
+            if not tool_was_called:
+                messages = _build_messages(history, command)
+                messages.append(SystemMessage(
+                    content=f"[SYSTEM] You answered without calling a tool. "
+                            f"Call {suggested_tool}() now to get real data. "
+                            "Do NOT respond from memory."
+                ))
+                continue
+        return result
+    return result
 
 
 def stream_agent(command: str,
                  history: list[dict] | None = None,
                  session: SessionState | None = None):
-    from langchain_core.messages import AIMessageChunk, ToolMessage
+    from langchain_core.messages import AIMessageChunk, SystemMessage, ToolMessage
     from langchain_core.runnables.config import RunnableConfig
     from app.models import Action, ActionType, OrchestrationResult
     from app.orchestrator.interpreter import strip_tool_call_tags
@@ -788,6 +837,21 @@ def stream_agent(command: str,
     session.cancel_requested.clear()
     agent = build_agent(session)
     messages = _build_messages(history, command)
+
+    suggested_tool = _match_system_query(command)
+    if suggested_tool and "remote" not in command.lower():
+        probe_result = agent.invoke({"messages": messages})
+        probe_msgs = probe_result.get("messages", [])
+        tool_was_called = any(
+            isinstance(m, ToolMessage) for m in probe_msgs
+        )
+        if not tool_was_called:
+            messages = _build_messages(history, command)
+            messages.append(SystemMessage(
+                content=f"[SYSTEM] You answered without calling a tool. "
+                        f"Call {suggested_tool}() now to get real data. "
+                        "Do NOT respond from memory."
+            ))
 
     chat_tokens = []
     raw_tokens = []
