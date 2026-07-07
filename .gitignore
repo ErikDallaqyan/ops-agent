@@ -8,3 +8,5 @@ venv/
 dist/
 build/
 *.zip
+.pytest_cache/
+.ruff_cache/
