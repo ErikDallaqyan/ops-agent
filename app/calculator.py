@@ -1,5 +1,9 @@
 import ast
 import operator
+import threading
+
+from app.config import config
+
 
 _ALLOWED_OPS = {
     ast.Add: operator.add,
@@ -23,23 +27,21 @@ _ALLOWED_FUNCS = {
     "float": float,
 }
 
-
-_MAX_RECURSION_DEPTH = 50
-_eval_depth = 0
+_local = threading.local()
 
 
 def _eval_node(node: ast.AST) -> float:
-    global _eval_depth
-    _eval_depth += 1
-    if _eval_depth > _MAX_RECURSION_DEPTH:
-        _eval_depth = 0
+    depth = getattr(_local, "depth", 0)
+    _local.depth = depth + 1
+    if _local.depth > config.calc_max_recursion_depth:
+        _local.depth = 0
         raise ValueError("Expression too deeply nested")
     try:
         return _eval_node_impl(node)
     finally:
-        _eval_depth -= 1
-        if _eval_depth < 0:
-            _eval_depth = 0
+        _local.depth -= 1
+        if _local.depth < 0:
+            _local.depth = 0
 
 
 def _eval_node_impl(node: ast.AST) -> float:
@@ -58,6 +60,10 @@ def _eval_node_impl(node: ast.AST) -> float:
         op = _ALLOWED_OPS.get(type(node.op))
         if op is None:
             raise ValueError(f"Unsupported operator: {type(node.op).__name__}")
+        if isinstance(node.op, ast.Pow):
+            right = _eval_node(node.right)
+            if isinstance(right, (int, float)) and abs(right) > config.max_pow_exponent:
+                raise ValueError(f"Exponent too large: {right} > {config.max_pow_exponent}")
         return op(_eval_node(node.left), _eval_node(node.right))
     if isinstance(node, ast.Call):
         func_name = getattr(node.func, "id", None)
@@ -65,6 +71,9 @@ def _eval_node_impl(node: ast.AST) -> float:
             raise ValueError(f"Unsupported function: {func_name}")
         args = [_eval_node(arg) for arg in node.args]
         kwargs = {kw.arg: _eval_node(kw.value) for kw in node.keywords}
+        if func_name == "pow":
+            if len(args) >= 2 and isinstance(args[1], (int, float)) and abs(args[1]) > config.max_pow_exponent:
+                raise ValueError(f"Exponent too large: {args[1]} > {config.max_pow_exponent}")
         return _ALLOWED_FUNCS[func_name](*args, **kwargs)
     if isinstance(node, ast.Compare):
         raise ValueError(
@@ -75,8 +84,7 @@ def _eval_node_impl(node: ast.AST) -> float:
 
 
 def calculate(expression: str) -> str:
-    global _eval_depth
-    _eval_depth = 0
+    _local.depth = 0
     try:
         tree = ast.parse(expression.strip(), mode="eval")
         result = _eval_node(tree)

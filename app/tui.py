@@ -16,7 +16,8 @@ from rich.markup import escape as rich_escape
 
 from app.config import config
 from app.models import Srerun
-from app.agent import stream_agent, SessionState
+from app.agent import stream_agent
+from app.session import SessionState
 from app.orchestrator.interpreter import is_tool_call, strip_shell_prompt
 from app.prompts import INTERPRETER_SYSTEM_PROMPT, ANALYZER_SYSTEM_PROMPT
 from app.sre.runner import run_rblox
@@ -25,7 +26,25 @@ from app.sre.logger import log_run
 
 DEMO_PREFIX = "demo:"
 CORE_PREFIX = "core:"
-VERSION = "v0.1.0"
+
+
+def _provider_label() -> str:
+    base = config.api_base
+    if "localhost" in base or "127.0.0.1" in base:
+        return "Local"
+    return "Remote"
+
+
+def _trim_history(history: list[dict]) -> list[dict]:
+    if len(history) > config.conversation_max_entries:
+        history[:] = history[-config.conversation_max_entries:]
+    total = 0
+    for i in range(len(history) - 1, -1, -1):
+        total += len(history[i].get("content", ""))
+        if total > config.conversation_max_chars:
+            history[:] = history[i + 1:]
+            break
+    return history
 
 
 def word_wrap(text: str, width: int | None = None) -> str:
@@ -36,19 +55,15 @@ def word_wrap(text: str, width: int | None = None) -> str:
     for paragraph in text.split("\n"):
         words = paragraph.split(" ")
         current = ""
-        line_count = 0
         for word in words:
             if len(current) + len(word) + (1 if current else 0) > width:
                 if current:
-                    prefix = " " if line_count > 0 else ""
-                    lines.append(prefix + current)
-                    line_count += 1
+                    lines.append(current)
                 current = word
             else:
                 current = (current + " " + word).strip()
         if current:
-            prefix = " " if line_count > 0 else ""
-            lines.append(prefix + current)
+            lines.append(current)
     return "\n".join(lines)
 
 
@@ -201,16 +216,16 @@ class TuiApp(App):
             with Container(id="input-container"):
                 yield Input(id="input", placeholder="Ask anything... 'check disk space'")
             yield Static(
-                f"[bold #3366cc]Build[/bold #3366cc] · [bold white]{config.demo_model}[/bold white] · [#666666]Ollama Local[/#666666]",
+                f"[bold #3366cc]Model[/bold #3366cc] · [bold white]{config.demo_model}[/bold white] · [#666666]{_provider_label()}[/#666666]",
                 id="status-row",
             )
             with Horizontal(id="tip-line"):
                 yield Static("●", id="tip-bullet")
                 yield Static("  Tip  ", id="tip-label")
-                yield Static("Dangerous commands will ask for permission first", id="tip-text")
+                yield Static("Double-Escape to cancel, Dangerous commands will ask for permission first", id="tip-text")
             with Horizontal(id="bottom-bar"):
                 yield Static(os.getcwd(), id="path")
-                yield Static(VERSION, id="version")
+                yield Static(config.version, id="version")
 
     def action_scroll_up(self) -> None:
         self.query_one("#log", AutoCopyRichLog).scroll_up()
@@ -223,6 +238,8 @@ class TuiApp(App):
         if now - self._last_esc_time < 0.4:
             self._session.cancel_requested.set()
             self._log_write("[dim]Cancelling...[/dim]")
+        else:
+            self._log_write("[dim]Press Escape again to cancel[/dim]")
         self._last_esc_time = now
 
     def _reenable_input(self) -> None:
@@ -241,8 +258,6 @@ class TuiApp(App):
         self._last_chat: str = ""
         self._busy = False
 
-    MAX_LOG_LINES = 200
-
     def _force_repaint(self) -> None:
         try:
             self.screen.refresh()
@@ -251,7 +266,7 @@ class TuiApp(App):
 
     def _log_write(self, text: str) -> None:
         self._log_buffer.append(text)
-        if len(self._log_buffer) > self.MAX_LOG_LINES:
+        if len(self._log_buffer) > config.max_log_lines:
             self._log_buffer.pop(0)
         log = self.query_one("#log", AutoCopyRichLog)
         log.write(text)
@@ -260,31 +275,37 @@ class TuiApp(App):
     def _stream_update(self, text: str) -> None:
         if is_tool_call(text):
             return
-        log = self.query_one("#log", AutoCopyRichLog)
-        log.clear()
-        for line in self._log_buffer:
-            log.write(line)
-        log.write(f"[#444444]{rich_escape(word_wrap(text, self._wrap_width))}[/#444444]")
-        self._force_repaint()
+        try:
+            log = self.query_one("#log", AutoCopyRichLog)
+            log.clear()
+            for line in self._log_buffer:
+                log.write(line)
+            log.write(f"[#444444]{rich_escape(word_wrap(text, self._wrap_width))}[/#444444]")
+            self._force_repaint()
+        except Exception:
+            pass
 
     def _stream_finalize(self, text: str) -> None:
         if is_tool_call(text):
             return
-        wrapped = rich_escape(word_wrap(text, self._wrap_width))
-        wrapped_marked = f"[bold white]{wrapped}[/bold white]"
-        self._log_buffer.append(wrapped_marked)
-        if len(self._log_buffer) > self.MAX_LOG_LINES:
-            self._log_buffer.pop(0)
-        log = self.query_one("#log", AutoCopyRichLog)
-        log.clear()
-        for line in self._log_buffer:
-            log.write(line)
-        self._force_repaint()
+        try:
+            wrapped = rich_escape(word_wrap(text, self._wrap_width))
+            wrapped_marked = f"[bold white]{wrapped}[/bold white]"
+            self._log_buffer.append(wrapped_marked)
+            if len(self._log_buffer) > config.max_log_lines:
+                self._log_buffer.pop(0)
+            log = self.query_one("#log", AutoCopyRichLog)
+            log.clear()
+            for line in self._log_buffer:
+                log.write(line)
+            self._force_repaint()
+        except Exception:
+            pass
 
     def _restore_status_row(self) -> None:
         try:
             self.query_one("#status-row", Static).update(
-                f"[bold #3366cc]Build[/bold #3366cc] · [bold white]{config.demo_model}[/bold white] · [#666666]Ollama Local[/#666666]"
+                f"[bold #3366cc]Model[/bold #3366cc] · [bold white]{config.demo_model}[/bold white] · [#666666]{_provider_label()}[/#666666]"
             )
         except Exception:
             pass
@@ -323,6 +344,15 @@ class TuiApp(App):
         except Exception:
             self._wrap_width = shutil.get_terminal_size().columns
         self._wrap_width = max(self._wrap_width, 40)
+
+    def _history_copy(self) -> list[dict]:
+        with self._history_lock:
+            return list(self._history)
+
+    def _history_append(self, entries: list[dict]) -> None:
+        with self._history_lock:
+            self._history.extend(entries)
+            _trim_history(self._history)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if self._busy:
@@ -367,7 +397,8 @@ class TuiApp(App):
             self._session.processing.set()
             input_widget.disabled = True
             self._set_progress("Processing...")
-            threading.Thread(target=self._handle_demo, args=(line, self._history), daemon=True).start()
+            history_copy = self._history_copy()
+            threading.Thread(target=self._handle_demo, args=(line, history_copy), daemon=True).start()
             return
 
         self._busy = True
@@ -375,7 +406,8 @@ class TuiApp(App):
         self._session.processing.set()
         input_widget.disabled = True
         self._set_progress("Processing...")
-        threading.Thread(target=self._handle_demo, args=(f"{DEMO_PREFIX} {line}", self._history), daemon=True).start()
+        history_copy = self._history_copy()
+        threading.Thread(target=self._handle_demo, args=(f"{DEMO_PREFIX} {line}", history_copy), daemon=True).start()
 
     def _handle_demo(self, command: str, history: list[dict]) -> None:
         try:
@@ -383,8 +415,7 @@ class TuiApp(App):
         except Exception as e:
             self.call_from_thread(self._log_write, f"[bold red]CRASHED:[/bold red] {rich_escape(str(e))}")
         finally:
-            chat = getattr(self, '_last_chat', None)
-            self.call_from_thread(self._flush_and_reenable, chat)
+            self.call_from_thread(self._flush_and_reenable, self._last_chat)
 
     def _run_demo(self, command: str, history: list[dict]) -> None:
         original_cmd = command[len(DEMO_PREFIX):].strip()
@@ -453,11 +484,9 @@ class TuiApp(App):
                         for output in result.tool_outputs:
                             if len(output) > 1000:
                                 output = output[:1000] + "\n[truncated]"
-                            parts.append(f"tool_output:\n{output}")
-                        history.append({"role": "system", "content": "\n".join(parts)})
-                    max_history = 30
-                    if len(history) > max_history:
-                        history[:] = history[-max_history:]
+                            parts.append(output)
+                        history.append({"role": "tool", "content": "\n".join(parts)})
+                    _trim_history(history)
 
             break
         else:

@@ -2,7 +2,8 @@ import re
 
 from langchain_core.messages import AIMessage, ToolMessage
 
-from app.agent import run_agent, SessionState
+from app.agent import run_agent
+from app.session import SessionState
 from app.models import Action, ActionType, OrchestrationResult
 
 
@@ -10,9 +11,6 @@ _TOOL_NAMES = "|".join([
     "run_local", "confirm", "run_remote",
     "calc", "open_app", "search_browser",
     "type", "press", "wait",
-    "get_current_date", "get_disk_usage", "get_uptime",
-    "list_home_files", "get_username", "get_shell",
-    "get_top_processes", "get_memory_usage",
 ])
 
 _TOOL_CALL_RE = re.compile(
@@ -21,7 +19,6 @@ _TOOL_CALL_RE = re.compile(
     r'|__arg\d+\s*='
     r'|\b(?:' + _TOOL_NAMES + r')\s*\(\s*["\']'
     r'|^[a-z_]+\s+__arg\d+'
-    r'|^Action\b.*?:|^Action\s+Input\b.*?:'
     r'|<function=\w+>.*?</function>'
     r'|</?tool_call>'
     r'|</?parameter>'

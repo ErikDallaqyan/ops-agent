@@ -1,7 +1,8 @@
+from app.config import config
 from app.models import Srerun, ActionType
 from app.orchestrator.interpreter import interpret, is_tool_call, strip_shell_prompt
 from app.prompts import INTERPRETER_SYSTEM_PROMPT, ANALYZER_SYSTEM_PROMPT
-from app.agent import SessionState
+from app.session import SessionState
 from app.sre.runner import run_rblox
 from app.sre.analyzer import analyze
 from app.sre.logger import log_run
@@ -10,6 +11,30 @@ from app.spinner import Spinner
 
 DEMO_PREFIX = "demo:"
 CORE_PREFIX = "core:"
+
+
+def _trim_history(history: list[dict]) -> list[dict]:
+    if len(history) > config.conversation_max_entries:
+        history[:] = history[-config.conversation_max_entries:]
+    total = 0
+    for i in range(len(history) - 1, -1, -1):
+        total += len(history[i].get("content", ""))
+        if total > config.conversation_max_chars:
+            history[:] = history[i + 1:]
+            break
+    return history
+
+
+def _append_tool_history(history: list[dict], tool_outputs: list[str]) -> None:
+    if not tool_outputs:
+        return
+    parts = []
+    for output in tool_outputs:
+        if len(output) > 1000:
+            output = output[:1000] + "\n[truncated]"
+        parts.append(output)
+    history.append({"role": "tool", "content": "\n".join(parts)})
+    _trim_history(history)
 
 
 def handle_demo(command: str, history: list[dict] | None = None,
@@ -45,15 +70,8 @@ def handle_demo(command: str, history: list[dict] | None = None,
                 if clean:
                     print(f"  {clean}")
 
-        if history is not None and result.tool_outputs:
-            parts = []
-            for output in result.tool_outputs:
-                if len(output) > 1000:
-                    output = output[:1000] + "\n[truncated]"
-                parts.append(f"tool_output:\n{output}")
-            history.append({"role": "system", "content": "\n".join(parts)})
-            if len(history) > 30:
-                history[:] = history[-30:]
+        if history is not None:
+            _append_tool_history(history, result.tool_outputs)
 
         if not result.actions and not result.tool_outputs and result.raw_response:
             raw = result.raw_response.strip()

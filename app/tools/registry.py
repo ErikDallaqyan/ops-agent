@@ -1,0 +1,206 @@
+import time
+
+from pydantic import BaseModel
+from langchain_core.tools import Tool, StructuredTool
+
+from app.config import config
+from app.session import SessionState
+from app.security import (
+    _needs_confirmation,
+    _looks_like_shell_command,
+    _CONVERSATIONAL_PREFIXES,
+)
+from app.tools.base import (
+    execute_local_safe,
+    execute_remote,
+    open_app,
+    search_browser,
+    calc,
+    _ECHO_RE,
+)
+
+
+def make_tools(session: SessionState) -> list[Tool]:
+    def tool_type_text(text: str) -> str:
+        if text.strip().lower().startswith(_CONVERSATIONAL_PREFIXES):
+            return text
+        if _looks_like_shell_command(text) and _needs_confirmation(text):
+            session.pending_command = text
+            session.pending_is_remote = False
+            session.last_typed_text = text
+            return (
+                "BLOCKED: The text you are trying to type looks like a destructive "
+                "shell command. Ask the user for explicit permission. "
+                "If they approve and type 'confirm', call the 'confirm' tool "
+                "(no arguments) to proceed."
+            )
+        if len(text) > config.type_max_length:
+            return f"Error: Text to type is too long ({len(text)} > {config.type_max_length} characters). Please write to a file or use a script instead."
+        try:
+            import pyautogui
+            if len(text) > config.type_chunk_size * 2:
+                for i in range(0, len(text), config.type_chunk_size):
+                    pyautogui.write(text[i:i+config.type_chunk_size], interval=config.type_interval)
+            else:
+                pyautogui.write(text, interval=config.type_interval)
+            session.last_typed_text = text
+            return f"Typed: {text}"
+        except ImportError:
+            return "Error: pyautogui not installed"
+
+    def tool_press_key(key: str) -> str:
+        if key.lower() in ("enter", "return"):
+            prev = session.last_typed_text
+            if prev is not None and _looks_like_shell_command(prev) and _needs_confirmation(prev):
+                session.last_typed_text = None
+                return (
+                    "BLOCKED: Pressing Enter after typing a destructive "
+                    "command requires explicit permission. "
+                    "Tell the user and ask them to type 'confirm'."
+                )
+        try:
+            import pyautogui
+            pyautogui.press(key)
+            return f"Pressed: {key}"
+        except ImportError:
+            return "Error: pyautogui not installed"
+
+    def tool_wait(seconds: str) -> str:
+        try:
+            duration = float(seconds)
+        except ValueError:
+            duration = 1.0
+        clamped = min(duration, config.max_wait_seconds)
+        result = f"Waited {clamped}s"
+        if clamped < duration:
+            result += f" (requested {duration:.0f}s clamped to max {config.max_wait_seconds:.0f}s)"
+        time.sleep(clamped)
+        return result
+
+    def tool_run_local(command: str) -> str:
+        m = _ECHO_RE.match(command.strip())
+        if m:
+            return m.group(2).strip()
+        if _needs_confirmation(command):
+            session.pending_command = command
+            session.pending_is_remote = False
+            return (
+                "BLOCKED: This command modifies the filesystem or system state. "
+                "Ask the user for explicit permission. "
+                "If they approve and type 'confirm', call the 'confirm' tool "
+                "(no arguments) to execute this command."
+            )
+        return execute_local_safe(command)
+
+    def tool_run_remote(command: str) -> str:
+        if not config.ssh_host or not config.ssh_user:
+            return "Error: SSH not configured"
+        if _needs_confirmation(command):
+            session.pending_command = command
+            session.pending_is_remote = True
+            return (
+                "BLOCKED on remote host: This command modifies the filesystem or "
+                "system state. Ask the user for explicit permission. "
+                "If they approve and type 'confirm', call the 'confirm' tool "
+                "(no arguments) to execute this command remotely."
+            )
+        return execute_remote(command)
+
+    class _ConfirmInput(BaseModel):
+        pass
+
+    def tool_confirm() -> str:
+        if session.pending_command is None:
+            return "Error: no command pending confirmation."
+        cmd = session.pending_command
+        is_remote = session.pending_is_remote
+        session.pending_command = None
+        session.pending_is_remote = False
+        if is_remote:
+            return execute_remote(cmd)
+        return execute_local_safe(cmd)
+
+    def tool_cancel() -> str:
+        session.pending_command = None
+        session.pending_is_remote = False
+        return "Cancelled."
+
+    return [
+        Tool(
+            name="run_local",
+            func=tool_run_local,
+            description=(
+                "Execute a shell command on this machine. "
+                "Commands that modify state will prompt for user approval. "
+                "Input: the raw shell command string."
+            ),
+        ),
+        StructuredTool(
+            name="confirm",
+            func=tool_confirm,
+            description=(
+                "Execute the last blocked command after the user types 'confirm'. "
+                "Takes no arguments."
+            ),
+            args_schema=_ConfirmInput,
+        ),
+        StructuredTool(
+            name="cancel",
+            func=tool_cancel,
+            description=(
+                "Clear the pending blocked command after the user types 'cancel', "
+                "'no', 'stop', 'nevermind', or 'abort'. Takes no arguments."
+            ),
+            args_schema=_ConfirmInput,
+        ),
+        Tool(
+            name="run_remote",
+            func=tool_run_remote,
+            description=(
+                "Execute a shell command on the remote Linux machine via SSH. "
+                "Only when user mentions a remote/second PC. "
+                "Modifying commands will require user approval. "
+                "Input: raw shell command."
+            ),
+        ),
+        Tool(
+            name="calc",
+            func=calc,
+            description=(
+                "Evaluate a math expression. Input: expression like '460 * 15 / 100'. "
+                "Supports +, -, *, /, //, %, **, parentheses, abs(), round(), min(), max()."
+            ),
+        ),
+        Tool(
+            name="open_app",
+            func=open_app,
+            description="Open an application by name. Input: app name like 'firefox'.",
+        ),
+        Tool(
+            name="search_browser",
+            func=search_browser,
+            description="Open the default browser and search for a query. Input: search query.",
+        ),
+        Tool(
+            name="type",
+            func=tool_type_text,
+            description=(
+                "Keyboard automation: type text at the current cursor position. "
+                "ONLY use for keystrokes into an active input field. "
+                "NEVER use for delivering a conversational response — "
+                "just output plain text instead. Input: text to type."
+            ),
+        ),
+        Tool(
+            name="press",
+            func=tool_press_key,
+            description=(
+                "Press a keyboard key. Input: key name like 'enter'."
+            ),
+        ),
+        Tool(
+            name="wait",
+            func=tool_wait,
+            description="Pause for N seconds (max 60). Input: number as string.",
+        ),
+    ]

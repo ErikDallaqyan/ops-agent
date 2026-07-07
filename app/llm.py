@@ -5,15 +5,23 @@ from langchain_openai import ChatOpenAI
 from app.config import config
 
 
+_LLM_CACHE: dict[str, ChatOpenAI] = {}
+
+
 def _client(model: str) -> ChatOpenAI:
-    return ChatOpenAI(
+    cached = _LLM_CACHE.get(model)
+    if cached is not None:
+        return cached
+    client = ChatOpenAI(
         model=model,
         base_url=config.api_base,
         api_key=config.api_key,
         timeout=config.api_timeout,
         max_retries=2,
-        max_tokens=2048,
+        max_tokens=config.max_tokens,
     )
+    _LLM_CACHE[model] = client
+    return client
 
 
 def ask(model: str, messages: list[dict]) -> str:

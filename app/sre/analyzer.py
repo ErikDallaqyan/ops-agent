@@ -1,21 +1,19 @@
 from app.config import config
 from app.llm import ask, parse_json_block
-from app.prompts import ANALYZER_SYSTEM_PROMPT, ANALYZER_USER_PROMPT
+from app.prompts import ANALYZER_SYSTEM_PROMPT
 from app.models import Analysis, RunResult
 
 
-_MAX_OUTPUT_CHARS = 50000
-
-
 def _call_llm(output: str) -> str:
-    truncated = f"OUTPUT:\n{output[: _MAX_OUTPUT_CHARS]}\n"
-    if len(output) > _MAX_OUTPUT_CHARS:
-        truncated += f"\n[NOTE: Output was truncated to {_MAX_OUTPUT_CHARS} characters]"
+    truncated = f"OUTPUT:\n{output[: config.max_output_chars]}\n"
+    if len(output) > config.max_output_chars:
+        truncated += f"\n[NOTE: Output was truncated to {config.max_output_chars} characters]"
+    user_content = f"Analyze this rblox test output:\n\n{truncated}"
     return ask(
         model=config.core_model,
         messages=[
             {"role": "system", "content": ANALYZER_SYSTEM_PROMPT},
-            {"role": "user", "content": ANALYZER_USER_PROMPT.replace("{output}", truncated)},
+            {"role": "user", "content": user_content},
         ],
     )
 

@@ -16,7 +16,7 @@ class Spinner:
     def __exit__(self, *args):
         self._stop.set()
         if self._thread:
-            self._thread.join()
+            self._thread.join(timeout=1.0)
         sys.stdout.write("\r" + " " * (len(self.message) + 6) + "\r")
         sys.stdout.flush()
 
