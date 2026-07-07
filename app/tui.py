@@ -18,7 +18,7 @@ from app.config import config
 from app.models import Srerun
 from app.agent import stream_agent
 from app.session import SessionState
-from app.orchestrator.interpreter import is_tool_call, strip_shell_prompt
+from app.orchestrator.interpreter import is_tool_call, strip_shell_prompt, strip_non_english_prefix
 from app.prompts import INTERPRETER_SYSTEM_PROMPT, ANALYZER_SYSTEM_PROMPT
 from app.sre.runner import run_rblox
 from app.sre.analyzer import analyze
@@ -428,25 +428,12 @@ class TuiApp(App):
             tool_outputs = []
             chat_tokens = []
             error = None
-            last_stream_update = 0.0
 
             for event_type, data in stream_agent(cmd, history, self._session):
                 if event_type == "token":
                     chat_tokens.append(data)
-                    now = time.time()
-                    if now - last_stream_update > 0.03:
-                        self.call_from_thread(self._stream_update, "".join(chat_tokens))
-                        last_stream_update = now
                 elif event_type == "tool_output":
                     tool_outputs.append(data)
-                    display = data
-                    lines = display.split("\n")
-                    if len(lines) > 20:
-                        display = "\n".join(lines[:20]) + f"\n[dim]... {len(lines) - 20} more lines[/dim]"
-                    if len(display) > 1000:
-                        display = display[:1000] + "..."
-                    self.call_from_thread(self._log_write,
-                        f"[bold green]{rich_escape(word_wrap(display, self._wrap_width))}[/bold green]")
                 elif event_type == "error":
                     error = data
                 elif event_type == "done":
@@ -456,7 +443,7 @@ class TuiApp(App):
             cleaned_chat = ""
             if chat_response:
                 if not is_tool_call(chat_response):
-                    chat_response = strip_shell_prompt(chat_response)
+                    chat_response = strip_non_english_prefix(strip_shell_prompt(chat_response))
                     cleaned_chat = chat_response
                 else:
                     cleaned_chat = "(tool output, no chat response)"

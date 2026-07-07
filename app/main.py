@@ -1,6 +1,6 @@
 from app.config import config
 from app.models import Srerun, ActionType
-from app.orchestrator.interpreter import interpret, is_tool_call, strip_shell_prompt
+from app.orchestrator.interpreter import interpret, is_tool_call, strip_shell_prompt, strip_non_english_prefix
 from app.prompts import INTERPRETER_SYSTEM_PROMPT, ANALYZER_SYSTEM_PROMPT
 from app.session import SessionState
 from app.sre.runner import run_rblox
@@ -66,7 +66,7 @@ def handle_demo(command: str, history: list[dict] | None = None,
 
         for action in result.actions:
             if action.type == ActionType.CHAT:
-                clean = strip_shell_prompt(action.target)
+                clean = strip_non_english_prefix(strip_shell_prompt(action.target))
                 if clean:
                     print(f"  {clean}")
 
@@ -76,7 +76,7 @@ def handle_demo(command: str, history: list[dict] | None = None,
         if not result.actions and not result.tool_outputs and result.raw_response:
             raw = result.raw_response.strip()
             if not is_tool_call(raw):
-                raw = strip_shell_prompt(raw)
+                raw = strip_non_english_prefix(strip_shell_prompt(raw))
                 if raw:
                     print(f"  {raw}")
 

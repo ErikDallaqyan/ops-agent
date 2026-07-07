@@ -38,6 +38,21 @@ _SHELL_PROMPT_RE = re.compile(
 )
 
 
+def strip_non_english_prefix(text: str) -> str:
+    if not text:
+        return text
+    has_thai = any(0x0E00 <= ord(c) <= 0x0E7F for c in text[:300])
+    if not has_thai:
+        return text.strip()
+    m = re.search(r'(?:^|\n)\s*([A-Z][A-Za-z0-9\'\"].*)$', text, re.DOTALL)
+    if m:
+        return m.group(1).strip()
+    m = re.search(r'(?:^|\n)\s*([A-Z])', text)
+    if m:
+        text = text[m.start(1):].strip()
+    return text.strip()
+
+
 def strip_shell_prompt(text: str) -> str:
     text = text.rstrip()
     text = _SHELL_PROMPT_RE.sub('', text)

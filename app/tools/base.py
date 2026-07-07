@@ -17,6 +17,8 @@ DESKTOP_DIRS = [
 ]
 
 _ECHO_RE = re.compile(r"""echo\s+(["'])(.*?)\1\s*$""", re.DOTALL)
+_MAX_OUTPUT_LINES = 80
+_OUTPUT_KEEP_LINES = 40
 
 
 def execute_local_safe(command: str) -> str:
@@ -39,6 +41,10 @@ def execute_local_safe(command: str) -> str:
             return "(no output)"
         if output.rstrip().endswith("..."):
             output += "\n[WARNING: Output may be truncated.]"
+        lines = output.split("\n")
+        if len(lines) > _MAX_OUTPUT_LINES:
+            output = "\n".join(lines[: _OUTPUT_KEEP_LINES])
+            output += f"\n[WARNING: Output truncated from {len(lines)} to {_OUTPUT_KEEP_LINES} lines.]"
         return output
     except subprocess.TimeoutExpired:
         return "Error: command timed out"
@@ -70,6 +76,10 @@ def execute_remote(command: str) -> str:
         output = proc.stdout.strip() or "(no output)"
         if output.rstrip().endswith("..."):
             output += "\n[WARNING: Output may be truncated.]"
+        lines = output.split("\n")
+        if len(lines) > _MAX_OUTPUT_LINES:
+            output = "\n".join(lines[: _OUTPUT_KEEP_LINES])
+            output += f"\n[WARNING: Output truncated from {len(lines)} to {_OUTPUT_KEEP_LINES} lines.]"
         return output
     except subprocess.TimeoutExpired:
         return "Error: SSH command timed out"
