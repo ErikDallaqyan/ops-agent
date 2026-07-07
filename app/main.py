@@ -1,3 +1,5 @@
+import re
+
 from app.config import config
 from app.models import Srerun, ActionType
 from app.orchestrator.interpreter import interpret, is_tool_call, strip_shell_prompt, strip_non_english_prefix
@@ -37,10 +39,71 @@ def _append_tool_history(history: list[dict], tool_outputs: list[str]) -> None:
     _trim_history(history)
 
 
+_DELETE_RE = re.compile(
+    r'(?:delete|remove|erase|clear|empty|trash)\s+(?:(?:all|every)\s+)?'
+    r'(?:files?\s+(?:in|from|inside)\s+)?'
+    r'(.+)',
+    re.IGNORECASE,
+)
+
+
+def _construct_command(text: str) -> str | None:
+    m = _DELETE_RE.match(text.strip())
+    if m:
+        path = m.group(1).strip().rstrip(".,!?")
+        if path.startswith("~/") or path.startswith("/") or path.startswith("."):
+            return f"rm -rf {path}"
+    return None
+
+
+def _confirm_from_session(session: SessionState, history: list[dict] | None) -> bool:
+    from app.tools.base import execute_local_safe, execute_remote
+    if not session.pending_command:
+        return False
+    cmd = session.pending_command
+    is_remote = session.pending_is_remote
+    session.pending_command = None
+    session.pending_is_remote = False
+    out = execute_remote(cmd) if is_remote else execute_local_safe(cmd)
+    if history is not None:
+        history.append({"role": "user", "content": f"confirm: {cmd}"})
+        history.append({"role": "assistant", "content": out})
+    print(f"  {out}")
+    return True
+
+
+def _run_direct_command(cmd: str, session: SessionState, history: list[dict] | None) -> bool:
+    from app.security import _needs_confirmation
+    from app.tools.base import execute_local_safe
+    if not _needs_confirmation(cmd):
+        out = execute_local_safe(cmd)
+        if history is not None:
+            history.append({"role": "user", "content": cmd})
+            history.append({"role": "assistant", "content": out})
+        print(f"  {out}")
+        return True
+    session.pending_command = cmd
+    session.pending_is_remote = False
+    print("  BLOCKED: This command modifies the filesystem or system state.")
+    print("  Type 'confirm' to proceed.")
+    return True
+
+
 def handle_demo(command: str, history: list[dict] | None = None,
                 session: SessionState | None = None) -> None:
     original_cmd = command[len(DEMO_PREFIX):].strip()
     max_retries = 3
+
+    if session and original_cmd.strip().lower() == "confirm":
+        if _confirm_from_session(session, history):
+            return
+        print("  No command pending confirmation.")
+        return
+
+    constructed = _construct_command(original_cmd)
+    if constructed and session:
+        _run_direct_command(constructed, session, history)
+        return
 
     for attempt in range(max_retries):
         cmd = original_cmd

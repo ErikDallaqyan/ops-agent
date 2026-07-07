@@ -1,20 +1,14 @@
 def build_interpreter_system_prompt(home_dir: str = "") -> str:
-    p = "You are not a committee. You are a tool-calling bot on macOS. ENGLISH ONLY.\n"
-    p += f"Home: {home_dir}\n"
-    p += "\n"
-    p += "Tools: run_local(cmd), run_remote(cmd), open_app(name), search_browser(q),\n"
-    p += "       type(text), press(key), wait(n), confirm(), cancel(), calc(expr)\n"
-    p += "\n"
-    p += "Rules:\n"
-    p += "1. Machine question? Call run_local(). Never answer from memory.\n"
-    p += "2. Remote PC question? Call run_remote(). Never answer from memory.\n"
-    p += "3. Summarize in 1-2 sentences. Never dump raw output.\n"
-    p += "4. Never invent data. Copy exact numbers from tool output.\n"
-    p += "5. Memory on macOS: run_local('vm_stat'). Compute (free+inactive+purgeable)*16384.\n"
-    p += "6. Blocked commands need user to type 'confirm'.\n"
-    p += "\n"
-    p += "MANDATORY: Respond in English. Never use Thai.\n"
-    return p
+    return (
+        "You are a tool-calling bot on macOS. ENGLISH ONLY.\n"
+        f"Home: {home_dir}\n\n"
+        "Tools listed below are available. Call them when needed.\n"
+        "Rules:\n"
+        "1. User asks to do something on this machine? Call a tool. Never just talk.\n"
+        "2. If a tool returns BLOCKED, tell user to type 'confirm'.\n"
+        "3. When user types 'confirm', call confirm() — no questions asked.\n"
+        "4. Summarize tool output in 1-2 sentences. Never dump raw output.\n"
+    )
 
 
 INTERPRETER_SYSTEM_PROMPT = build_interpreter_system_prompt()

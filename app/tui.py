@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -26,6 +27,13 @@ from app.sre.logger import log_run
 
 DEMO_PREFIX = "demo:"
 CORE_PREFIX = "core:"
+
+_DELETE_RE = re.compile(
+    r'(?:delete|remove|erase|clear|empty|trash)\s+(?:(?:all|every)\s+)?'
+    r'(?:files?\s+(?:in|from|inside)\s+)?'
+    r'(.+)',
+    re.IGNORECASE,
+)
 
 
 def _provider_label() -> str:
@@ -417,9 +425,55 @@ class TuiApp(App):
         finally:
             self.call_from_thread(self._flush_and_reenable, self._last_chat)
 
+    def _construct_command(self, text: str) -> str | None:
+        m = _DELETE_RE.match(text.strip())
+        if m:
+            path = m.group(1).strip().rstrip(".,!?")
+            if path.startswith("~/") or path.startswith("/") or path.startswith("."):
+                return f"rm -rf {path}"
+        return None
+
     def _run_demo(self, command: str, history: list[dict]) -> None:
         original_cmd = command[len(DEMO_PREFIX):].strip()
         max_retries = 3
+
+        if original_cmd.strip().lower() == "confirm":
+            if self._session.pending_command:
+                from app.tools.base import execute_local_safe, execute_remote
+                cmd = self._session.pending_command
+                is_remote = self._session.pending_is_remote
+                self._session.pending_command = None
+                self._session.pending_is_remote = False
+                out = execute_remote(cmd) if is_remote else execute_local_safe(cmd)
+                self.call_from_thread(self._log_write, f"{rich_escape(out)}")
+                with self._history_lock:
+                    history.append({"role": "user", "content": f"confirm: {cmd}"})
+                    history.append({"role": "assistant", "content": out})
+                    _trim_history(history)
+                self._last_chat = out
+                return
+            self.call_from_thread(self._log_write, "[dim]No command pending confirmation.[/dim]")
+            return
+
+        constructed = self._construct_command(original_cmd)
+        if constructed:
+            from app.security import _needs_confirmation
+            from app.tools.base import execute_local_safe
+            if not _needs_confirmation(constructed):
+                out = execute_local_safe(constructed)
+                self.call_from_thread(self._log_write, f"{rich_escape(out)}")
+                with self._history_lock:
+                    history.append({"role": "user", "content": constructed})
+                    history.append({"role": "assistant", "content": out})
+                    _trim_history(history)
+                self._last_chat = out
+                return
+            self._session.pending_command = constructed
+            self._session.pending_is_remote = False
+            self.call_from_thread(self._log_write,
+                "[bold yellow]BLOCKED: This command modifies the filesystem or system state.[/bold yellow]")
+            self.call_from_thread(self._log_write, "[dim]Type 'confirm' to proceed.[/dim]")
+            return
 
         for attempt in range(max_retries):
             cmd = original_cmd
