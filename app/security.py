@@ -3,6 +3,12 @@ import shlex
 from pathlib import Path
 
 
+_INTERPRETER_COMMANDS = frozenset({
+    "bash", "sh", "zsh", "ksh", "dash",
+    "python3", "python",
+    "perl", "ruby", "osascript", "lua", "node",
+})
+
 _DESTRUCTIVE_COMMANDS = frozenset({
     "rm", "mv", "cp", "mkdir", "rmdir", "chmod", "chown", "ln", "dd",
     "truncate", "fdisk", "mkfs", "format",
@@ -13,13 +19,6 @@ _DESTRUCTIVE_COMMANDS = frozenset({
     "ssh", "scp", "rsync",
     "crontab", "mount", "umount",
     "passwd", "useradd", "userdel", "usermod",
-    "bash", "sh", "zsh", "ksh", "dash",
-    "python3", "python", "perl", "ruby", "osascript", "lua", "node",
-})
-
-_INTERPRETER_COMMANDS = frozenset({
-    "bash", "sh", "zsh", "ksh", "python3", "python",
-    "perl", "ruby", "osascript", "lua", "node",
 })
 
 _SHELL_META_TOKENS = frozenset({
@@ -80,8 +79,8 @@ def _command_is_destructive(command: str) -> bool:
         return False
     base = Path(parts[0]).name
 
-    if base in _INTERPRETER_COMMANDS and ("-c" in parts or "-e" in parts):
-        return True
+    if base in _INTERPRETER_COMMANDS:
+        return "-c" in parts or "-e" in parts
     if base == "find":
         for flag in ("-delete", "-exec", "-execdir", "-ok"):
             if flag in parts:

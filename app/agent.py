@@ -1,4 +1,5 @@
-import time
+import json
+import re
 from typing import Any
 from pathlib import Path
 
@@ -10,6 +11,28 @@ from app.session import SessionState
 from app.history import _build_messages
 from app.tools import make_tools
 from app.prompts import build_interpreter_system_prompt
+
+
+_JSON_TOOL_RE = re.compile(
+    r'(?:```(?:json)?\s*)?\{\s*"name"\s*:\s*"(.*?)"\s*,\s*"arguments"\s*:\s*\{(.*?)\}\s*\}(?:\s*```)?',
+    re.DOTALL,
+)
+
+
+def _parse_json_tool_call(content: str, tool_map: dict) -> tuple | None:
+    m = _JSON_TOOL_RE.search(content)
+    if not m:
+        return None
+    tool_name = m.group(1)
+    if tool_name not in tool_map:
+        return None
+    args_raw = m.group(2).strip()
+    tool_args: dict = {}
+    for kv in re.finditer(r'"(.*?)"\s*:\s*"(.*?)"(?:,|$)', args_raw):
+        key, val = kv.group(1), kv.group(2)
+        val = val.replace('\\"', '"').replace("\\n", "\n")
+        tool_args[key] = val
+    return tool_name, tool_args
 
 
 def build_agent(session: SessionState) -> Any:
@@ -50,99 +73,146 @@ def run_agent(command: str,
 def stream_agent(command: str,
                  history: list[dict] | None = None,
                  session: SessionState | None = None):
-    from langchain_core.messages import AIMessageChunk, ToolMessage
-    from langchain_core.runnables.config import RunnableConfig
+    from langchain_core.messages import SystemMessage, AIMessage, ToolMessage
     from app.models import Action, ActionType, OrchestrationResult
-    from app.orchestrator.interpreter import strip_tool_call_tags
 
     if session is None:
         session = SessionState()
     session.cancel_requested.clear()
-    agent = build_agent(session)
-    messages = _build_messages(history, command)
 
-    chat_tokens = []
-    raw_tokens = []
-    tool_outputs = []
-    error = None
+    llm = ChatOpenAI(
+        model=config.demo_model,
+        base_url=config.api_base,
+        api_key=config.api_key,
+        temperature=0.0,
+        timeout=config.api_timeout,
+        max_retries=2,
+        max_tokens=config.max_tokens,
+    )
 
-    accumulated_text = ""
-    yielded_len = 0
-    stream_start = time.monotonic()
+    tools = make_tools(session)
+    tool_map = {t.name: t for t in tools}
+    llm_with_tools = llm.bind_tools(tools)
 
-    _REPETITION_WINDOW = 8
-    _REPETITION_THRESHOLD = 5
-    _REPETITION_MIN_SENTENCE_LEN = 20
+    home_dir = str(Path.home())
+    system_prompt = build_interpreter_system_prompt(home_dir)
 
-    try:
-        for chunk, _ in agent.stream(
-            {"messages": messages},
-            config=RunnableConfig(recursion_limit=config.agent_recursion_limit),
-            stream_mode="messages",
-        ):
-            if time.monotonic() - stream_start > config.stream_timeout_seconds:
-                yield ("error", "Stopped: response took too long")
-                return
-            if session.cancel_requested.is_set():
-                yield ("error", "Cancelled by user")
-                return
-            if isinstance(chunk, AIMessageChunk):
-                if chunk.content:
-                    raw_tokens.append(chunk.content)
-                    accumulated_text += chunk.content
+    messages = [SystemMessage(content=system_prompt)]
+    messages.extend(_build_messages(history, command))
 
-                    lower_text = accumulated_text.lower()
-                    idx = -1
-                    for marker in ("<function", "<tool_call", "<parameter", "</function", "</tool_call", "</parameter"):
-                        m_idx = lower_text.find(marker)
-                        if m_idx != -1:
-                            if idx == -1 or m_idx < idx:
-                                idx = m_idx
+    max_iterations = 10
 
-                    if idx != -1:
-                        clean_text = accumulated_text[:idx]
+    last_tool_output = None
+
+    for _ in range(max_iterations):
+        if session.cancel_requested.is_set():
+            yield ("error", "Cancelled")
+            return
+
+        try:
+            response = llm_with_tools.invoke(messages)
+        except Exception as e:
+            yield ("error", f"LLM call failed: {e}")
+            return
+
+        messages.append(response)
+
+        if hasattr(response, "tool_calls") and response.tool_calls:
+            for tc in response.tool_calls:
+                tool_name = tc["name"]
+                tool_args = tc.get("args", {})
+
+                if tool_name not in tool_map:
+                    yield ("error", f"Unknown tool: {tool_name}")
+                    return
+
+                tool_func = tool_map[tool_name].func
+
+                try:
+                    if tool_args:
+                        arg = next(iter(tool_args.values()))
+                        output = tool_func(arg)
                     else:
-                        clean_text = accumulated_text
+                        output = tool_func()
+                except Exception as e:
+                    output = f"Error: {e}"
 
-                    new_text = clean_text[yielded_len:]
-                    if new_text:
-                        chat_tokens.append(new_text)
-                        yield ("token", new_text)
-                        yielded_len += len(new_text)
+                yield ("tool_output", output)
+                last_tool_output = output
 
-                        if not tool_outputs and len(chat_tokens) >= _REPETITION_WINDOW:
-                            text = "".join(chat_tokens)
-                            sentences = [
-                                s.strip().lower()
-                                for s in text.replace("!", ".").replace("?", ".").split(".")
-                                if len(s.strip()) > _REPETITION_MIN_SENTENCE_LEN
-                            ]
-                            if len(sentences) >= _REPETITION_WINDOW:
-                                recent = sentences[-_REPETITION_WINDOW:]
-                                unique = set(recent)
-                                if len(recent) - len(unique) >= _REPETITION_THRESHOLD:
-                                    yield ("error", "Stopped: response repeating without making progress")
-                                    return
-            elif isinstance(chunk, ToolMessage):
-                content = chunk.content
-                if chunk.name in ("run_local", "run_remote"):
-                    content = "[TOOL] " + content
-                tool_outputs.append(content)
-                yield ("tool_output", content)
-    except Exception as e:
-        error = f"[{type(e).__name__}] {e}"
-        yield ("error", error)
+                tool_call_id = tc.get("id", "") if isinstance(tc, dict) else tc.id if hasattr(tc, "id") else ""
+                messages.append(ToolMessage(content=output, tool_call_id=tool_call_id))
+
+            continue
+
+        content = (response.content or "").strip()
+        if content:
+
+            m = re.search(
+                r'<function=(\w+)>\s*<parameter=\w+>\s*(.*?)\s*</parameter>\s*</function>',
+                content, re.DOTALL,
+            )
+            if m:
+                tool_name = m.group(1)
+                tool_arg = m.group(2).strip()
+
+                if tool_name not in tool_map:
+                    yield ("error", f"Unknown tool: {tool_name}")
+                    return
+
+                tool_func = tool_map[tool_name].func
+                try:
+                    output = tool_func(tool_arg)
+                except Exception as e:
+                    output = f"Error: {e}"
+
+                yield ("tool_output", output)
+                last_tool_output = output
+                messages.append(ToolMessage(content=output, tool_call_id="xml"))
+                continue
+
+            json_tool = _parse_json_tool_call(content, tool_map)
+            if json_tool:
+                tool_name, tool_args = json_tool
+                tool_func = tool_map[tool_name].func
+                try:
+                    if tool_args:
+                        arg = next(iter(tool_args.values()))
+                        output = tool_func(arg)
+                    else:
+                        output = tool_func()
+                except Exception as e:
+                    output = f"Error: {e}"
+
+                yield ("tool_output", output)
+                last_tool_output = output
+                messages.append(ToolMessage(content=output, tool_call_id="json"))
+                continue
+
+            result = OrchestrationResult(
+                command=command,
+                actions=[Action(type=ActionType.CHAT, target=content)],
+                success=True,
+                raw_response=content,
+                tool_outputs=[],
+            )
+            yield ("token", content)
+            yield ("done", result)
+            return
+
+        if last_tool_output:
+            result = OrchestrationResult(
+                command=command,
+                actions=[Action(type=ActionType.CHAT, target=last_tool_output)],
+                success=True,
+                raw_response=last_tool_output,
+                tool_outputs=[],
+            )
+            yield ("token", last_tool_output)
+            yield ("done", result)
+            return
+
+        yield ("error", "LLM returned empty response")
         return
 
-    chat_response = strip_tool_call_tags("".join(chat_tokens)).strip()
-    raw_response = "".join(raw_tokens).strip()
-
-    result = OrchestrationResult(
-        command=command,
-        actions=[Action(type=ActionType.CHAT, target=chat_response)] if chat_response.strip() else [],
-        success=error is None,
-        error=error,
-        raw_response=raw_response,
-        tool_outputs=tool_outputs,
-    )
-    yield ("done", result)
+    yield ("error", "Agent loop exceeded max iterations")

@@ -13,6 +13,8 @@ from app.security import (
 from app.tools.base import (
     execute_local_safe,
     execute_remote,
+    execute_vm,
+    get_vm_ip,
     open_app,
     search_browser,
     calc,
@@ -26,7 +28,7 @@ def make_tools(session: SessionState) -> list[Tool]:
             return text
         if _looks_like_shell_command(text) and _needs_confirmation(text):
             session.pending_command = text
-            session.pending_is_remote = False
+            session.pending_target = "local"
             session.last_typed_text = text
             return (
                 "BLOCKED: The text you are trying to type looks like a destructive "
@@ -83,7 +85,7 @@ def make_tools(session: SessionState) -> list[Tool]:
             return m.group(2).strip()
         if _needs_confirmation(command):
             session.pending_command = command
-            session.pending_is_remote = False
+            session.pending_target = "local"
             return (
                 "BLOCKED: This command modifies the filesystem or system state. "
                 "Ask the user for explicit permission. "
@@ -97,7 +99,7 @@ def make_tools(session: SessionState) -> list[Tool]:
             return "Error: SSH not configured"
         if _needs_confirmation(command):
             session.pending_command = command
-            session.pending_is_remote = True
+            session.pending_target = "remote"
             return (
                 "BLOCKED on remote host: This command modifies the filesystem or "
                 "system state. Ask the user for explicit permission. "
@@ -109,20 +111,36 @@ def make_tools(session: SessionState) -> list[Tool]:
     class _ConfirmInput(BaseModel):
         pass
 
+    def tool_run_vm(command: str) -> str:
+        if not config.ssh_host or not config.ssh_user or not config.vm_ssh_user:
+            return "Error: VM SSH not configured"
+        if _needs_confirmation(command):
+            session.pending_command = command
+            session.pending_target = "vm"
+            return (
+                "BLOCKED on VM: This command modifies the filesystem or system state. "
+                "Ask the user for explicit permission. "
+                "If they approve and type 'confirm', call the 'confirm' tool "
+                "(no arguments) to execute this command inside the VM."
+            )
+        return execute_vm(command, session)
+
     def tool_confirm() -> str:
         if session.pending_command is None:
             return "Error: no command pending confirmation."
         cmd = session.pending_command
-        is_remote = session.pending_is_remote
+        target = session.pending_target
         session.pending_command = None
-        session.pending_is_remote = False
-        if is_remote:
+        session.pending_target = "local"
+        if target == "remote":
             return execute_remote(cmd)
+        if target == "vm":
+            return execute_vm(cmd, session)
         return execute_local_safe(cmd)
 
     def tool_cancel() -> str:
         session.pending_command = None
-        session.pending_is_remote = False
+        session.pending_target = "local"
         return "Cancelled."
 
     return [
@@ -160,6 +178,16 @@ def make_tools(session: SessionState) -> list[Tool]:
                 "Execute a shell command on the remote Linux machine via SSH. "
                 "Only when user mentions a remote/second PC. "
                 "Modifying commands will require user approval. "
+                "Input: raw shell command."
+            ),
+        ),
+        Tool(
+            name="run_vm",
+            func=tool_run_vm,
+            description=(
+                "Execute a shell command inside the VM (running on the remote Linux "
+                "machine, reached via SSH through that machine). Only use when the user "
+                "mentions the VM. Modifying commands will require user approval. "
                 "Input: raw shell command."
             ),
         ),

@@ -80,9 +80,19 @@ class Config:
 
     log_dir: str = os.environ.get("ITSM_LOG_DIR", "app/logs")
 
+    vm_name: str = os.environ.get("ITSM_VM_NAME", "itsm-vm")
+    vm_ssh_user: str = os.environ.get("ITSM_VM_SSH_USER", "")
+    vm_ssh_port: int = _safe_int(os.environ.get("ITSM_VM_SSH_PORT", "22"), 22)
+    vm_command_timeout: int = 45
+    vm_ip_discovery_timeout: int = 15
+
     def check_ssh_config(self) -> None:
         if (self.ssh_host and not self.ssh_user) or (self.ssh_user and not self.ssh_host):
             raise ValueError("Invalid SSH configuration: both ITSM_SSH_HOST and ITSM_SSH_USER must be set")
+
+    def check_vm_config(self) -> None:
+        if not self.vm_ssh_user:
+            raise ValueError("ITSM_VM_SSH_USER must be set to use VM tools")
 
 
 config = Config()

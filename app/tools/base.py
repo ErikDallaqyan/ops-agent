@@ -8,6 +8,7 @@ from pathlib import Path
 
 from app.config import config
 from app.calculator import calculate
+from app.session import SessionState
 
 
 DESKTOP_DIRS = [
@@ -81,6 +82,90 @@ def execute_remote(command: str) -> str:
             output = "\n".join(lines[: _OUTPUT_KEEP_LINES])
             output += f"\n[WARNING: Output truncated from {len(lines)} to {_OUTPUT_KEEP_LINES} lines.]"
         return output
+    except subprocess.TimeoutExpired:
+        return "Error: SSH command timed out"
+    except Exception as e:
+        return f"Error: {e}"
+
+
+def get_vm_ip(session: SessionState, force_refresh: bool = False) -> str:
+    if not force_refresh and session.vm_ip:
+        return session.vm_ip
+    if not config.ssh_host or not config.ssh_user:
+        return "Error: SSH not configured"
+    result = execute_remote(
+        f"virsh --connect qemu:///session domifaddr {config.vm_name}"
+    )
+    if result.startswith("Error:"):
+        return result
+    for line in result.split("\n"):
+        parts = line.split()
+        if len(parts) >= 4 and parts[2] == "ipv4":
+            ip = parts[3].split("/")[0]
+            session.vm_ip = ip
+            return ip
+    return (
+        "Error: could not determine VM IP (virsh domifaddr returned no ipv4 address"
+        " — is itsm-vm running?)"
+    )
+
+
+def execute_vm(command: str, session: SessionState) -> str:
+    if not config.ssh_host or not config.ssh_user or not config.vm_ssh_user:
+        return "Error: VM SSH not configured"
+    vm_ip = get_vm_ip(session)
+    if vm_ip.startswith("Error:"):
+        return vm_ip
+
+    def _run(ip: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [
+                "ssh",
+                "-J", f"{config.ssh_user}@{config.ssh_host}:{config.ssh_port}",
+                "-p", str(config.vm_ssh_port),
+                "-o", "BatchMode=yes",
+                "-o", f"ConnectTimeout={config.ssh_timeout}",
+                f"{config.vm_ssh_user}@{ip}",
+                command,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=config.vm_command_timeout,
+        )
+
+    def _format_output(proc: subprocess.CompletedProcess) -> str:
+        output = proc.stdout.strip() or "(no output)"
+        if output.rstrip().endswith("..."):
+            output += "\n[WARNING: Output may be truncated.]"
+        lines = output.split("\n")
+        if len(lines) > _MAX_OUTPUT_LINES:
+            output = "\n".join(lines[: _OUTPUT_KEEP_LINES])
+            output += f"\n[WARNING: Output truncated from {len(lines)} to {_OUTPUT_KEEP_LINES} lines.]"
+        return output
+
+    try:
+        proc = _run(vm_ip)
+        if proc.returncode == 0:
+            return _format_output(proc)
+        err = proc.stderr.strip()
+        if proc.returncode == 255 or (
+            err
+            and any(
+                kw in err
+                for kw in ("Could not resolve hostname", "Connection refused", "Connection timed out")
+            )
+        ):
+            session.vm_ip = None
+            vm_ip = get_vm_ip(session, force_refresh=True)
+            if vm_ip.startswith("Error:"):
+                return vm_ip
+            proc = _run(vm_ip)
+            if proc.returncode == 0:
+                return _format_output(proc)
+            err = proc.stderr.strip() or f"SSH command failed (exit {proc.returncode})"
+            return f"Error: {err}"
+        err = err or f"SSH command failed (exit {proc.returncode})"
+        return f"Error: {err}"
     except subprocess.TimeoutExpired:
         return "Error: SSH command timed out"
     except Exception as e:

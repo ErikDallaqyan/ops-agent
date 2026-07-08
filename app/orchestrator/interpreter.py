@@ -8,7 +8,7 @@ from app.models import Action, ActionType, OrchestrationResult
 
 
 _TOOL_NAMES = "|".join([
-    "run_local", "confirm", "run_remote",
+    "run_local", "confirm", "run_remote", "run_vm",
     "calc", "open_app", "search_browser",
     "type", "press", "wait",
 ])
@@ -103,6 +103,7 @@ def interpret(command: str, history: list[dict] | None = None,
                 raw_response="",
                 tool_outputs=[],
             )
+
         return OrchestrationResult(
             command=command,
             actions=actions,

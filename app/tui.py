@@ -294,8 +294,6 @@ class TuiApp(App):
             pass
 
     def _stream_finalize(self, text: str) -> None:
-        if is_tool_call(text):
-            return
         try:
             wrapped = rich_escape(word_wrap(text, self._wrap_width))
             wrapped_marked = f"[bold white]{wrapped}[/bold white]"
@@ -439,12 +437,17 @@ class TuiApp(App):
 
         if original_cmd.strip().lower() == "confirm":
             if self._session.pending_command:
-                from app.tools.base import execute_local_safe, execute_remote
+                from app.tools.base import execute_local_safe, execute_remote, execute_vm
                 cmd = self._session.pending_command
-                is_remote = self._session.pending_is_remote
+                target = self._session.pending_target
                 self._session.pending_command = None
-                self._session.pending_is_remote = False
-                out = execute_remote(cmd) if is_remote else execute_local_safe(cmd)
+                self._session.pending_target = "local"
+                if target == "remote":
+                    out = execute_remote(cmd)
+                elif target == "vm":
+                    out = execute_vm(cmd, self._session)
+                else:
+                    out = execute_local_safe(cmd)
                 self.call_from_thread(self._log_write, f"{rich_escape(out)}")
                 with self._history_lock:
                     history.append({"role": "user", "content": f"confirm: {cmd}"})
@@ -469,7 +472,7 @@ class TuiApp(App):
                 self._last_chat = out
                 return
             self._session.pending_command = constructed
-            self._session.pending_is_remote = False
+            self._session.pending_target = "local"
             self.call_from_thread(self._log_write,
                 "[bold yellow]BLOCKED: This command modifies the filesystem or system state.[/bold yellow]")
             self.call_from_thread(self._log_write, "[dim]Type 'confirm' to proceed.[/dim]")
@@ -488,6 +491,7 @@ class TuiApp(App):
                     chat_tokens.append(data)
                 elif event_type == "tool_output":
                     tool_outputs.append(data)
+                    self.call_from_thread(self._log_write, data)
                 elif event_type == "error":
                     error = data
                 elif event_type == "done":
@@ -496,20 +500,18 @@ class TuiApp(App):
             chat_response = "".join(chat_tokens).strip()
             cleaned_chat = ""
             if chat_response:
-                if not is_tool_call(chat_response):
-                    chat_response = strip_non_english_prefix(strip_shell_prompt(chat_response))
-                    cleaned_chat = chat_response
-                else:
-                    cleaned_chat = "(tool output, no chat response)"
+                chat_response = strip_non_english_prefix(strip_shell_prompt(chat_response))
+                cleaned_chat = chat_response
             elif tool_outputs:
-                cleaned_chat = "(tool output, no chat response)"
+                cleaned_chat = tool_outputs[-1]
 
             self._last_chat = cleaned_chat
 
-            if result is None or error:
-                if error:
+            err_msg = error or (result.error if result and not result.success else None)
+            if result is None or error or (result and not result.success):
+                if err_msg:
                     self.call_from_thread(self._log_write,
-                        f"[bold red]FAILED:[/bold red] {rich_escape(word_wrap(error, self._wrap_width))}")
+                        f"[bold red]FAILED:[/bold red] {rich_escape(word_wrap(err_msg, self._wrap_width))}")
                 if chat_tokens or tool_outputs:
                     break
                 if attempt < max_retries - 1:

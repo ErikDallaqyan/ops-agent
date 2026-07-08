@@ -1,6 +1,6 @@
 # itsm-agent
 
-LLM-powered ITSM assistant for macOS. Uses a LangChain ReAct agent with tools for PC orchestration and SRE test analysis. Fully local.
+LLM-powered ITSM assistant for macOS. Uses a LangChain ReAct agent with tools for PC orchestration, VM management, and SRE test analysis. Fully local.
 
 ## Stack
 
@@ -24,8 +24,7 @@ Configure in `app/config.py`.
 ## Usage
 
 ```bash
-python -m app          # Launch TUI (default)
-python -m app --cli    # Launch CLI
+python -m app
 ```
 
 ### Demo — PC Orchestration
@@ -34,6 +33,9 @@ python -m app --cli    # Launch CLI
 > what is 15 percent of 460
 > open firefox and search for cats
 > run uname -a on the remote PC
+> start the vm on the linux host
+> memory in the vm
+> stop the vm on the linux host
 ```
 
 ### Core — SRE Analysis
@@ -49,16 +51,21 @@ source venv/bin/activate
 pip install -e .
 ```
 
-Copy `.env.example` to `.env` and configure your API endpoint:
+Copy `.env.example` to `.env` and configure:
 
 ```
 ITSM_API_BASE=http://localhost:8082/v1
 ITSM_API_KEY=ollama
 ITSM_DEMO_MODEL=qwen3-coder-30b-a3b
 ITSM_CORE_MODEL=qwen3-coder-30b-a3b
-ITSM_SSH_HOST=    # optional, leave blank if unused (both host and user are required if configured)
-ITSM_SSH_USER=
+ITSM_SSH_HOST=    # Linux jump host IP/hostname
+ITSM_SSH_USER=    # SSH user on the jump host
+ITSM_VM_NAME=itsm-vm       # QEMU/KVM VM name managed via virsh
+ITSM_VM_SSH_USER=          # SSH user inside the VM guest
+ITSM_VM_SSH_PORT=22
 ```
+
+`ITSM_SSH_HOST` + `ITSM_SSH_USER` are required for remote/VM tools. `ITSM_VM_SSH_USER` is required for VM tools.
 
 ## Tools (LangChain Agent)
 
@@ -67,7 +74,8 @@ The agent decides which tool to call based on the user's request:
 | Tool | Description |
 |------|-------------|
 | `run_local` | Execute shell commands on this machine |
-| `run_remote` | Execute shell commands on a remote Linux PC via SSH |
+| `run_remote` | Execute shell commands on the remote Linux jump host via SSH |
+| `run_vm` | Execute shell commands inside the VM via SSH ProxyJump through the Linux host |
 | `calc` | Safe math evaluation (`+`, `-`, `*`, `/`, `%`, `**`, `abs()`, etc.) |
 | `open_app` | Open an application by name |
 | `search_browser` | Open browser and search |
@@ -75,20 +83,41 @@ The agent decides which tool to call based on the user's request:
 | `press` | Press a keyboard key |
 | `wait` | Pause for N seconds |
 
+### Execution chain
+
+```
+Mac (run_local) ──SSH──→ Linux host (run_remote) ──SSH ProxyJump──→ VM (run_vm)
+```
+
+- **`run_remote`** — single SSH hop from Mac to the Linux host (key-based auth, `BatchMode=yes`).
+- **`run_vm`** — two-hop SSH via `-J` (ProxyJump) through the Linux host into the VM. VM IP is auto-discovered from `virsh domifaddr` and cached per session. On connection failure, the IP cache is invalidated and rediscovery is attempted once.
+
+### VM management flow
+
+The LLM automatically handles the lifecycle:
+- **Start/stop/status** → `run_remote` with `virsh --connect qemu:///session`
+- **Commands inside the VM** → `run_vm` (disk, memory, processes, etc.)
+- **VM not running?** The LLM detects the error from `get_vm_ip` and falls back to starting the VM first.
+
 ## Project Structure
 
 ```
 itsm-agent/
 ├── app/
-│   ├── __main__.py              # `python -m app` entry
-│   ├── main.py                  # CLI interface
+│   ├── __main__.py              # entry point, launches TUI
 │   ├── tui.py                   # Textual TUI interface
-│   ├── config.py                # API host, models, timeouts
+│   ├── config.py                # API host, models, timeouts, VM config
 │   ├── prompts.py               # LLM prompt templates
 │   ├── models.py                # Dataclasses
 │   ├── llm.py                   # LangChain ChatOpenAI client
-│   ├── agent.py                 # Tool definitions + agent builder
+│   ├── agent.py                 # Agent builder + stream loop (handles tool_calls, XML tags, JSON tool calls)
 │   ├── calculator.py            # Safe AST-based math evaluator
+│   ├── security.py              # Destructive command detection + confirmation flow
+│   ├── session.py               # Per-session state (pending commands, VM IP cache)
+│   ├── history.py               # Message history builder
+│   ├── tools/
+│   │   ├── base.py              # execute_local_safe, execute_remote, get_vm_ip, execute_vm
+│   │   └── registry.py          # make_tools() — wires all tools with security gating
 │   ├── orchestrator/
 │   │   └── interpreter.py       # Agent invocation → OrchestrationResult
 │   ├── sre/
@@ -96,14 +125,25 @@ itsm-agent/
 │   │   ├── analyzer.py          # Analyze output via LLM
 │   │   └── logger.py            # Log to disk
 │   └── logs/                    # Timestamped JSON logs
+├── tests/
+│   ├── test_agent.py            # VM tool tests, JSON parser tests
+│   ├── test_config.py
+│   ├── test_calculator.py
+│   └── test_interpreter.py
 ├── pyproject.toml               # Dependencies & metadata
+├── .env.example                 # Environment variable template
 └── README.md
 ```
 
 ## Architecture
 
-1. User sends a command → CLI (`main.py`) or TUI (`tui.py`)
-2. Agent (`agent.py`) built once per session with a LangChain `create_agent`
-3. Agent calls tools as needed (shell commands, calc, browser, type/press, etc.)
-4. Tool outputs returned in a stream; final LLM answer rendered in UI
-5. TUI displays tool outputs (green) and final chat (white)
+1. User sends a command → TUI (`tui.py`)
+2. Agent (`agent.py`) built per session with tools from `tools/registry.py`
+3. LLM streams decisions via `stream_agent()` which handles three calling conventions:
+   - OpenAI `tool_calls` attribute (native function calling)
+   - `<function>` XML tags in content
+   - `{"name": "...", "arguments": {...}}` JSON blocks in content
+4. Tool functions in `tools/base.py` execute commands and return output
+5. Results flow back as `StreamEvent` tuples (`"token"`, `"tool_output"`, `"error"`, `"done"`)
+6. TUI displays tool outputs in real-time and final chat on completion
+7. Destructive commands go through a confirmation gate (`security.py`) — LLM must call `confirm()` after user approval

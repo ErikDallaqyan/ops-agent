@@ -10,13 +10,8 @@ if sys.executable != venv_python and os.path.isfile(venv_python):
 
 
 def run() -> None:
-    from app.main import main
-
-    if any(arg == "--cli" for arg in sys.argv):
-        main()
-    else:
-        from app.tui import run_tui
-        run_tui()
+    from app.tui import run_tui
+    run_tui()
 
 
 if __name__ == "__main__":
