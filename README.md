@@ -16,6 +16,7 @@ LLM-powered ITSM assistant for macOS. Uses a LangChain agent loop with tools for
 
 | Role | Model |
 |------|-------|
+| All | `qwen3-coder-30b-a3b` |
 | All | `qwen2.5-coder:14b` |
 
 Configure in `app/config.py`.
@@ -23,14 +24,13 @@ Configure in `app/config.py`.
 ## Usage
 
 ```bash
-python -m app
+python3 -m app
 ```
 
 ### Demo — PC Orchestration
 ```
-> show disk space
-> what is 15 percent of 460
-> open firefox and search for cats
+> check disk space
+> top 3 processes by cpu
 > run uname -a on the remote PC
 > start the vm on the linux host
 > memory in the vm
@@ -74,12 +74,15 @@ The agent decides which tool to call based on the user's request:
 | `run_local` | Execute shell commands on this machine |
 | `run_remote` | Execute shell commands on the remote Linux jump host via SSH |
 | `run_vm` | Execute shell commands inside the VM via SSH ProxyJump through the Linux host |
+| `file_transfer` | Transfer a file from this Mac to the VM via rsync + SSH ProxyJump |
 | `calc` | Safe math evaluation (`+`, `-`, `*`, `/`, `%`, `**`, `abs()`, etc.) |
 | `open_app` | Open an application by name |
 | `search_browser` | Open browser and search |
 | `type` | Type text at cursor |
 | `press` | Press a keyboard key |
 | `wait` | Pause for N seconds |
+| `confirm` | Execute the last blocked destructive command after user approval |
+| `cancel` | Clear the pending blocked command |
 
 ### Execution chain
 
@@ -133,6 +136,8 @@ itsm-agent/
 │   ├── test_config.py
 │   ├── test_calculator.py
 │   └── test_interpreter.py
+├── demo/
+│   └── README.md                # Demo requirements & walkthrough
 ├── pyproject.toml               # Dependencies & metadata
 ├── .env.example                 # Environment variable template
 └── README.md

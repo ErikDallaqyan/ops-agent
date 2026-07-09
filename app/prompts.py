@@ -23,6 +23,7 @@ def build_interpreter_system_prompt(home_dir: str = "") -> str:
         "  run_local(command)     - shell command on this Mac\n"
         "  run_remote(command)    - shell command on remote Linux PC via SSH\n"
         "  run_vm(command)        - shell command inside the VM (reached through the remote Linux PC)\n"
+        "  file_transfer(source, destination) - transfer a file from this Mac to the VM\n"
         "  open_app(name)         - open an application\n"
         "  search_browser(query)  - open browser and search\n"
         "  type(text)             - type text via keyboard\n"

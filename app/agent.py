@@ -111,6 +111,8 @@ def _requires_tool_call(command: str) -> bool:
     if any(cmd.startswith(p) for p in (
         "hello", "hi", "hey", "my name is", "i'm ", "i am ", "call me",
         "good morning", "good afternoon", "good evening",
+        "what do you do", "what can you do", "what are you", "who are you",
+        "what is your purpose", "tell me about yourself",
     )):
         return False
     if cmd in ("hello", "hi", "hey", "yo", "sup", "help", "exit", "quit", "yes", "no", "thanks"):

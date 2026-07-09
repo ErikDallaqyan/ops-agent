@@ -59,6 +59,7 @@ def word_wrap(text: str, width: int | None = None) -> str:
     if width is None:
         width = shutil.get_terminal_size().columns
     width = max(width, 40)
+    width = min(width, 150)
     lines = []
     for paragraph in text.split("\n"):
         words = paragraph.split(" ")
@@ -158,7 +159,7 @@ class TuiApp(App):
     #footer {
         height: auto;
         width: 100%;
-        padding: 0 12 1 12;
+        padding: 0 4 0 4;
     }
     #input-container {
         background: #1a1a1a;
@@ -175,41 +176,32 @@ class TuiApp(App):
         padding: 0 2;
         text-style: bold;
     }
-    #status-row {
+    #footer-sep {
         height: 1;
-        padding: 0 2;
+        background: #1a1a1a;
+        margin: 0 2;
     }
-    #logo-line {
-        text-align: center;
-        color: #cccccc;
-        text-style: bold;
-        height: 4;
-        padding: 1 1;
-    }
-    #tip-line {
+    #footer-bar {
         height: 1;
-        padding: 0 2;
+        background: #111111;
+        margin: 0 4 1 4;
+        padding: 0 8;
     }
-    #tip-bullet {
-        color: #ff8800;
+    #footer-model {
+        color: #aaaaaa;
     }
-    #tip-label {
-        color: #ff8800;
-        text-style: bold;
+    #footer-divider {
+        color: #333333;
+        margin: 0 4;
     }
-    #tip-text {
-        color: #cccccc;
-        text-style: bold;
-    }
-    #bottom-bar {
-        height: 1;
-        padding: 0 2;
-    }
-    #path {
+    #footer-path {
         color: #555555;
         text-style: bold;
     }
-    #version {
+    #footer-spacer {
+        width: 1fr;
+    }
+    #footer-version {
         color: #555555;
         text-style: bold;
         text-align: right;
@@ -220,20 +212,15 @@ class TuiApp(App):
     def compose(self) -> ComposeResult:
         yield AutoCopyRichLog(id="log", highlight=True, markup=True)
         with Container(id="footer"):
-            yield Static("[bold white]ITSM-AGENT[/bold white]", id="logo-line")
             with Container(id="input-container"):
                 yield Input(id="input", placeholder="Ask anything... 'check disk space'")
-            yield Static(
-                f"[bold #3366cc]Model[/bold #3366cc] · [bold white]{config.model}[/bold white] · [#666666]{_provider_label()}[/#666666]",
-                id="status-row",
-            )
-            with Horizontal(id="tip-line"):
-                yield Static("●", id="tip-bullet")
-                yield Static("  Tip  ", id="tip-label")
-                yield Static("Double-Escape to cancel, Dangerous commands will ask for permission first", id="tip-text")
-            with Horizontal(id="bottom-bar"):
-                yield Static(os.getcwd(), id="path")
-                yield Static(config.version, id="version")
+            yield Static("", id="footer-sep")
+            with Horizontal(id="footer-bar"):
+                yield Static(f"[bold #3366cc]●[/bold #3366cc] [bold white]{config.model}[/bold white] [#666666]{_provider_label()}[/#666666]", id="footer-model")
+                yield Static("[bold #333333]│[/bold #333333]", id="footer-divider")
+                yield Static(os.getcwd(), id="footer-path")
+                yield Static("", id="footer-spacer")
+                yield Static(f"[#555555]{config.version}[/#555555]", id="footer-version")
 
     def action_scroll_up(self) -> None:
         self.query_one("#log", AutoCopyRichLog).scroll_up()
@@ -272,33 +259,32 @@ class TuiApp(App):
         except Exception:
             pass
 
-    def _log_write(self, text: str) -> None:
-        self._log_buffer.append(text)
+    def _log_write(self, text: str, escape: bool = True) -> None:
+        display = rich_escape(text) if escape else text
+        self._log_buffer.append(display)
         if len(self._log_buffer) > config.max_log_lines:
             self._log_buffer.pop(0)
         log = self.query_one("#log", AutoCopyRichLog)
-        log.write(text)
+        log.write(display)
         self._force_repaint()
 
     def _stream_finalize(self, text: str) -> None:
         try:
-            wrapped = rich_escape(word_wrap(text, self._wrap_width))
-            wrapped_marked = f"[bold white]{wrapped}[/bold white]"
-            self._log_buffer.append(wrapped_marked)
-            if len(self._log_buffer) > config.max_log_lines:
-                self._log_buffer.pop(0)
-            log = self.query_one("#log", AutoCopyRichLog)
-            log.clear()
-            for line in self._log_buffer:
-                log.write(line)
-            self._force_repaint()
+            if not text.strip():
+                return
+            wrapped = word_wrap(text, self._wrap_width - 2)
+            styled = "\n".join(
+                f"[bold #33cc66]▎[/bold #33cc66] {rich_escape(line)}"
+                for line in wrapped.split("\n")
+            )
+            self._log_write(styled, escape=False)
         except Exception:
             pass
 
     def _restore_status_row(self) -> None:
         try:
-            self.query_one("#status-row", Static).update(
-                f"[bold #3366cc]Model[/bold #3366cc] · [bold white]{config.model}[/bold white] · [#666666]{_provider_label()}[/#666666]"
+            self.query_one("#footer-model", Static).update(
+                f"[bold #3366cc]●[/bold #3366cc] [bold white]{config.model}[/bold white] [#666666]{_provider_label()}[/#666666]"
             )
         except Exception:
             pass
@@ -306,7 +292,9 @@ class TuiApp(App):
 
     def _set_progress(self, text: str) -> None:
         try:
-            self.query_one("#status-row", Static).update(f"[yellow]{text}[/yellow]")
+            self.query_one("#footer-model", Static).update(
+                f"[bold #3366cc]●[/bold #3366cc] [yellow]{text}[/yellow]"
+            )
         except Exception:
             pass
         self._force_repaint()
@@ -363,7 +351,9 @@ class TuiApp(App):
         if self._busy:
             return
 
-        self._log_write(f"[dim]> {rich_escape(line)}[/dim]")
+        sep_width = min(self._wrap_width - 4, 150)
+        self._log_write("[dim]─" * sep_width + "[/dim]", escape=False)
+        self._log_write(f"[bold #5599ff]▶ [/bold #5599ff]{rich_escape(line)}", escape=False)
 
         if line == "exit":
             self.exit()
@@ -453,7 +443,10 @@ class TuiApp(App):
                     out = execute_vm(cmd, self._session)
                 else:
                     out = execute_local_safe(cmd)
-                self.call_from_thread(self._log_write, f"{rich_escape(out)}")
+                self.call_from_thread(self._log_write, "[bold #ff8800]┌─ Tool ─────────────────────────────────────────────[/bold #ff8800]", escape=False)
+                for line_out in out.splitlines():
+                    self.call_from_thread(self._log_write, f"[dim #888888]│ {rich_escape(line_out)}[/dim #888888]", escape=False)
+                self.call_from_thread(self._log_write, "[bold #ff8800]└──────────────────────────────────────────────────────[/bold #ff8800]", escape=False)
                 with self._history_lock:
                     history.append({"role": "user", "content": f"confirm: {cmd}"})
                     history.append({"role": "assistant", "content": out})
@@ -470,7 +463,10 @@ class TuiApp(App):
             from app.tools.base import execute_local_safe
             if not _needs_confirmation(constructed):
                 out = execute_local_safe(constructed)
-                self.call_from_thread(self._log_write, f"{rich_escape(out)}")
+                self.call_from_thread(self._log_write, "[bold #ff8800]┌─ Tool ─────────────────────────────────────────────[/bold #ff8800]", escape=False)
+                for line_out in out.splitlines():
+                    self.call_from_thread(self._log_write, f"[dim #888888]│ {rich_escape(line_out)}[/dim #888888]", escape=False)
+                self.call_from_thread(self._log_write, "[bold #ff8800]└──────────────────────────────────────────────────────[/bold #ff8800]", escape=False)
                 with self._history_lock:
                     history.append({"role": "user", "content": constructed})
                     history.append({"role": "assistant", "content": out})
@@ -498,8 +494,23 @@ class TuiApp(App):
                     chat_tokens.append(data)
                 elif event_type == "tool_output":
                     tool_outputs.append(data)
-                    if len(data.splitlines()) <= 12:
-                        self.call_from_thread(self._log_write, data)
+                    lines = data.splitlines()
+                    self.call_from_thread(
+                        self._log_write,
+                        "[bold #ff8800]┌─ Tool ─────────────────────────────────────────────[/bold #ff8800]",
+                        escape=False,
+                    )
+                    for line in lines:
+                        self.call_from_thread(
+                            self._log_write,
+                            f"[dim #888888]│ {rich_escape(line)}[/dim #888888]",
+                            escape=False,
+                        )
+                    self.call_from_thread(
+                        self._log_write,
+                        "[bold #ff8800]└──────────────────────────────────────────────────────[/bold #ff8800]",
+                        escape=False,
+                    )
                 elif event_type == "error":
                     error = data
                 elif event_type == "done":

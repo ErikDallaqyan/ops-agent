@@ -1,3 +1,4 @@
+import subprocess
 import time
 
 from pydantic import BaseModel
@@ -143,6 +144,47 @@ def make_tools(session: SessionState) -> list[Tool]:
         session.pending_target = "local"
         return "Cancelled."
 
+    class FileTransferInput(BaseModel):
+        source: str
+        destination: str
+
+    def tool_file_transfer(source: str, destination: str) -> str:
+        if not config.ssh_host or not config.ssh_user or not config.vm_ssh_user:
+            return "Error: VM SSH not configured"
+        vm_ip = get_vm_ip(session)
+        if vm_ip.startswith("Error:"):
+            return vm_ip
+        proxy_jump = f"{config.ssh_user}@{config.ssh_host}:{config.ssh_port}"
+        rsync_cmd = [
+            "rsync", "-avzP",
+            "-e", (
+                f"ssh -J {proxy_jump} -o BatchMode=yes "
+                f"-o ConnectTimeout={config.ssh_timeout}"
+            ),
+            source,
+            f"{config.vm_ssh_user}@{vm_ip}:{destination}",
+        ]
+        try:
+            proc = subprocess.run(
+                rsync_cmd,
+                capture_output=True,
+                text=True,
+                timeout=config.vm_command_timeout + 60,
+            )
+            if proc.returncode != 0:
+                err = proc.stderr.strip() or f"rsync failed (exit {proc.returncode})"
+                return f"Error: {err}"
+            output = proc.stdout.strip() or "(no output)"
+            lines = output.split("\n")
+            if len(lines) > 40:
+                output = "\n".join(lines[:40])
+                output += f"\n[Output truncated from {len(lines)} lines]"
+            return output
+        except subprocess.TimeoutExpired:
+            return "Error: file transfer timed out"
+        except Exception as e:
+            return f"Error: {e}"
+
     return [
         Tool(
             name="run_local",
@@ -230,5 +272,15 @@ def make_tools(session: SessionState) -> list[Tool]:
             name="wait",
             func=tool_wait,
             description="Pause for N seconds (max 60). Input: number as string.",
+        ),
+        StructuredTool(
+            name="file_transfer",
+            func=tool_file_transfer,
+            description=(
+                "Transfer a file from this Mac to the VM. "
+                "Input: source (local file path on this Mac), "
+                "destination (path on the VM, e.g. /home/ero/filename)."
+            ),
+            args_schema=FileTransferInput,
         ),
     ]
