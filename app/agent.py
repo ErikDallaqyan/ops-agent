@@ -12,6 +12,59 @@ from app.tools import make_tools
 from app.prompts import build_interpreter_system_prompt
 
 
+def _extract_json_tool_calls(content: str, tool_map: dict) -> list[tuple[str, dict]]:
+    decoder = json.JSONDecoder()
+    results = []
+
+    fence_re = r'```(?:json)?\s*\n?(.*?)```'
+    for m in re.finditer(fence_re, content, re.DOTALL):
+        chunk = m.group(1).strip()
+        try:
+            obj = json.loads(chunk)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("name"), str) and isinstance(obj.get("arguments"), dict):
+            if obj["name"] in tool_map:
+                results.append((obj["name"], obj["arguments"]))
+
+    if results:
+        return results
+
+    pos = 0
+    while pos < len(content):
+        while pos < len(content) and content[pos] not in '{[':
+            pos += 1
+        if pos >= len(content):
+            break
+        try:
+            obj, end = decoder.raw_decode(content, pos)
+        except json.JSONDecodeError:
+            pos += 1
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("name"), str) and isinstance(obj.get("arguments"), dict):
+            if obj["name"] in tool_map:
+                results.append((obj["name"], obj["arguments"]))
+        pos = end
+
+    return results
+
+
+def _contains_tool_call_markers(content: str) -> bool:
+    raw = content.strip()
+    if not raw:
+        return False
+    if '```json' in raw:
+        return True
+    if '<function=' in raw:
+        return True
+    blocks = re.findall(r'```(?:\w*)\n?(.*?)```', raw, re.DOTALL)
+    for block in blocks:
+        block = block.strip()
+        if block.startswith('{') and '"name"' in block:
+            return True
+    return False
+
+
 def _parse_json_tool_call(content: str, tool_map: dict) -> tuple | None:
     raw = content.strip()
 
@@ -51,6 +104,20 @@ def _execute_tool(tool_name: str, tool_args: dict, tool_map: dict) -> tuple:
     return output, None
 
 
+def _requires_tool_call(command: str) -> bool:
+    cmd = command.strip().lower()
+    if not cmd:
+        return False
+    if any(cmd.startswith(p) for p in (
+        "hello", "hi", "hey", "my name is", "i'm ", "i am ", "call me",
+        "good morning", "good afternoon", "good evening",
+    )):
+        return False
+    if cmd in ("hello", "hi", "hey", "yo", "sup", "help", "exit", "quit", "yes", "no", "thanks"):
+        return False
+    return True
+
+
 def stream_agent(command: str,
                  history: list[dict] | None = None,
                  session: SessionState | None = None):
@@ -83,6 +150,8 @@ def stream_agent(command: str,
     max_iterations = 10
 
     last_tool_output = None
+    tool_was_called = False
+    tool_call_rejected = False
 
     for _ in range(max_iterations):
         if session.cancel_requested.is_set():
@@ -129,6 +198,7 @@ def stream_agent(command: str,
 
                 yield ("tool_output", output)
                 last_tool_output = output
+                tool_was_called = True
                 messages.append(ToolMessage(content=output, tool_call_id=tool_call_id))
 
             continue
@@ -136,36 +206,54 @@ def stream_agent(command: str,
         content = (response.content or "").strip()
         if content:
 
-            m = re.search(
+            xml_matches = list(re.finditer(
                 r'<function=(\w+)>\s*<parameter=\w+>\s*(.*?)\s*</parameter>\s*</function>',
                 content, re.DOTALL,
-            )
-            if m:
-                tool_name = m.group(1)
-                tool_arg = m.group(2).strip()
+            ))
+            if xml_matches:
+                for m in xml_matches:
+                    tool_name = m.group(1)
+                    tool_arg = m.group(2).strip()
 
-                output, err = _execute_tool(tool_name, {"__arg1": tool_arg}, tool_map)
-                if err:
-                    yield ("error", err)
-                    return
+                    output, err = _execute_tool(tool_name, {"__arg1": tool_arg}, tool_map)
+                    if err:
+                        yield ("error", err)
+                        return
 
-                yield ("tool_output", output)
-                last_tool_output = output
-                messages.append(ToolMessage(content=output, tool_call_id="xml"))
+                    yield ("tool_output", output)
+                    last_tool_output = output
+                    tool_was_called = True
+                    messages.append(ToolMessage(content=output, tool_call_id="xml"))
+
                 continue
 
-            json_tool = _parse_json_tool_call(content, tool_map)
-            if json_tool:
-                tool_name, tool_args = json_tool
+            json_tools = _extract_json_tool_calls(content, tool_map)
+            if json_tools:
+                for tool_name, tool_args in json_tools:
+                    output, err = _execute_tool(tool_name, tool_args, tool_map)
+                    if err:
+                        yield ("error", err)
+                        return
 
-                output, err = _execute_tool(tool_name, tool_args, tool_map)
-                if err:
-                    yield ("error", err)
-                    return
+                    yield ("tool_output", output)
+                    last_tool_output = output
+                    tool_was_called = True
+                    messages.append(ToolMessage(content=output, tool_call_id="json"))
 
-                yield ("tool_output", output)
-                last_tool_output = output
-                messages.append(ToolMessage(content=output, tool_call_id="json"))
+                continue
+
+            if _contains_tool_call_markers(content):
+                yield ("error", "Model produced an invalid tool-call format. Please rephrase your request.")
+                return
+
+            if not tool_was_called and not tool_call_rejected and _requires_tool_call(command):
+                tool_call_rejected = True
+                correction = (
+                    "STOP. You answered without calling a tool.\n\n"
+                    "You MUST call the appropriate tool first and use its real "
+                    "output. Do not fabricate data. Call the tool NOW."
+                )
+                messages.append(SystemMessage(content=correction))
                 continue
 
             result = OrchestrationResult(

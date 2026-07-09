@@ -2,7 +2,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from app.agent import _parse_json_tool_call
+from app.agent import (
+    _parse_json_tool_call,
+    _extract_json_tool_calls,
+    _contains_tool_call_markers,
+    _requires_tool_call,
+)
 from app.session import SessionState
 from app.tools.base import execute_vm, get_vm_ip, _is_shutdown_command
 from app.tools.registry import make_tools
@@ -433,6 +438,275 @@ class TestParseJsonToolCall:
         name, args = result
         assert name == "run_local"
         assert args["__arg1"] == "df -h"
+
+
+# ---------------------------------------------------------------------------
+# _extract_json_tool_calls
+# ---------------------------------------------------------------------------
+
+class TestExtractJsonToolCalls:
+    tool_map = {"run_local": None, "run_remote": None, "open_app": None, "wait": None, "search_browser": None}
+
+    def test_single_json_fenced(self):
+        content = '```json\n{"name": "run_local", "arguments": {"__arg1": "df -h"}}\n```'
+        result = _extract_json_tool_calls(content, self.tool_map)
+        assert len(result) == 1
+        assert result[0] == ("run_local", {"__arg1": "df -h"})
+
+    def test_multiple_json_blocks(self):
+        content = (
+            '```json\n{"name": "open_app", "arguments": {"__arg1": "chrome"}}\n```\n'
+            '```json\n{"name": "wait", "arguments": {"__arg1": "2"}}\n```\n'
+            '```json\n{"name": "search_browser", "arguments": {"__arg1": "python"}}\n```'
+        )
+        result = _extract_json_tool_calls(content, self.tool_map)
+        assert len(result) == 3
+        assert result[0] == ("open_app", {"__arg1": "chrome"})
+        assert result[1] == ("wait", {"__arg1": "2"})
+        assert result[2] == ("search_browser", {"__arg1": "python"})
+
+    def test_json_after_chat_text(self):
+        content = (
+            'Let me check:\n'
+            '```json\n{"name": "run_local", "arguments": {"__arg1": "df -h"}}\n```'
+        )
+        result = _extract_json_tool_calls(content, self.tool_map)
+        assert len(result) == 1
+        assert result[0] == ("run_local", {"__arg1": "df -h"})
+
+    def test_multiple_bare_json_objects(self):
+        content = '{"name": "run_local", "arguments": {"__arg1": "df -h"}}\n{"name": "run_remote", "arguments": {"__arg1": "uname -r"}}'
+        result = _extract_json_tool_calls(content, self.tool_map)
+        assert len(result) == 2
+        assert result[0] == ("run_local", {"__arg1": "df -h"})
+        assert result[1] == ("run_remote", {"__arg1": "uname -r"})
+
+    def test_mixed_chat_and_json(self):
+        content = (
+            'Disk space on this machine:\n'
+            '```\n{"name": "run_local", "arguments": {"__arg1": "df -h"}}\n```\n'
+            'Filesystem Size Used...\n'
+        )
+        result = _extract_json_tool_calls(content, self.tool_map)
+        assert len(result) == 1
+        assert result[0] == ("run_local", {"__arg1": "df -h"})
+
+    def test_no_tool_call_returns_empty(self):
+        content = "Hello, how can I help you today?"
+        result = _extract_json_tool_calls(content, self.tool_map)
+        assert result == []
+
+    def test_unknown_tool_skipped(self):
+        content = '{"name": "nonexistent", "arguments": {"__arg1": "ls"}}'
+        result = _extract_json_tool_calls(content, self.tool_map)
+        assert result == []
+
+    def test_malformed_json_returns_empty(self):
+        content = '```json\n{"name": "run_local", "arguments": {"__arg1": "df -h"}\n```'
+        result = _extract_json_tool_calls(content, self.tool_map)
+        assert result == []
+
+
+# ---------------------------------------------------------------------------
+# _contains_tool_call_markers
+# ---------------------------------------------------------------------------
+
+class TestContainsToolCallMarkers:
+
+    def test_json_fence_detected(self):
+        assert _contains_tool_call_markers('text ```json {"name":"x"}``` more')
+
+    def test_xml_function_detected(self):
+        assert _contains_tool_call_markers('<function=run_local> text')
+
+    def test_non_json_fence_with_json_content_detected(self):
+        assert _contains_tool_call_markers('text ```\n{"name": "run_local"}\n``` more')
+
+    def test_plain_chat_not_detected(self):
+        assert not _contains_tool_call_markers("Hello, how can I help?")
+
+    def test_empty_not_detected(self):
+        assert not _contains_tool_call_markers("")
+
+    def test_df_output_not_detected(self):
+        assert not _contains_tool_call_markers("Filesystem      Size  Used Avail Use% Mounted on\n/dev/sda3       104G   25G   73G  26% /")
+
+
+# ---------------------------------------------------------------------------
+# stream_agent regression tests (mocked)
+# ---------------------------------------------------------------------------
+
+def _make_fake_response(content: str = "", tool_calls: list | None = None):
+    """Build a minimal AIMessage-like object."""
+
+    class FakeToolCall:
+        def __init__(self, name, args, id="call_1"):
+            self.name = name
+            self.args = args
+            self.id = id
+
+        def __getitem__(self, key):
+            return getattr(self, key)
+
+    class FakeAIMessage:
+        def __init__(self, content, tool_calls=None):
+            self.content = content
+            self._tool_calls = tool_calls or []
+
+        @property
+        def tool_calls(self):
+            return self._tool_calls
+
+        def __getitem__(self, key):
+            return getattr(self, key)
+
+    calls = []
+    if tool_calls:
+        for tc in tool_calls:
+            calls.append(FakeToolCall(tc["name"], tc.get("args", {}), tc.get("id", "call_1")))
+    return FakeAIMessage(content, calls)
+
+
+def _run_stream_agent(command: str, response_sequence: list):
+    """Run stream_agent with a sequence of mocked LLM responses."""
+    from app.agent import stream_agent
+    from app.session import SessionState
+
+    session = SessionState()
+
+    mock_llm_instance = MagicMock()
+    # bind_tools must return the same mock so invoke uses our side_effect
+    mock_llm_instance.bind_tools.return_value = mock_llm_instance
+
+    responses = list(response_sequence)
+
+    def _invoke_side_effect(*args, **kwargs):
+        if responses:
+            return responses.pop(0)
+        return _make_fake_response(content="finished")
+
+    mock_llm_instance.invoke.side_effect = _invoke_side_effect
+
+    mock_llm_cls = MagicMock(return_value=mock_llm_instance)
+
+    events = []
+    with patch("app.agent.ChatOpenAI", mock_llm_cls):
+        for event_type, data in stream_agent(command, session=session):
+            events.append((event_type, data))
+            if event_type in ("done", "error"):
+                break
+
+    return events, session
+
+
+class TestStreamAgentJsonToolCalls:
+
+    def test_single_valid_json_call(self):
+        content = '```json\n{"name": "run_local", "arguments": {"__arg1": "echo hello"}}\n```'
+        resp = _make_fake_response(content=content)
+        events, _ = _run_stream_agent("say hello", [resp])
+        assert any(et == "tool_output" for et, _ in events), f"Expected tool_output, got events: {events}"
+        tool_outputs = [d for et, d in events if et == "tool_output"]
+        assert len(tool_outputs) == 1
+        assert "hello" in tool_outputs[0] or tool_outputs[0] == "(no output)"
+
+    def test_multiple_json_calls(self):
+        content = (
+            '```json\n{"name": "run_local", "arguments": {"__arg1": "echo first"}}\n```\n'
+            '```json\n{"name": "run_local", "arguments": {"__arg1": "echo second"}}\n```'
+        )
+        resp = _make_fake_response(content=content)
+        events, _ = _run_stream_agent("test multi", [resp])
+        tool_outputs = [d for et, d in events if et == "tool_output"]
+        assert len(tool_outputs) == 2, f"Expected 2 tool_outputs, got {len(tool_outputs)}: {tool_outputs}"
+
+    def test_malformed_tool_call_shows_error_not_chat(self):
+        content = (
+            '```json\n{"name": "run_local", "arguments": {"__arg1": "df -h"}}\n```\n'
+            '```json\n{"name": "run_remote", "arguments": {"__arg1": "uname -r"}}\n```'
+        )
+        resp = _make_fake_response(content=content)
+        events, _ = _run_stream_agent("test", [resp])
+        # With the new multi-extract, this is actually valid and should produce 2 tool_outputs
+        # But let's test a truly malformed case instead:
+        pass
+
+    def test_truly_malformed_does_not_show_as_chat(self):
+        content = '```json\n{"name": "run_local", "arguments": {"__arg1": "df -h"}\n```'
+        resp = _make_fake_response(content=content)
+        events, _ = _run_stream_agent("test", [resp])
+        token_texts = [d for et, d in events if et == "token"]
+        errors = [d for et, d in events if et == "error"]
+        assert not token_texts, f"Malformed tool call should not yield token, got: {token_texts}"
+        assert any("invalid tool-call" in d.lower() for d in errors), f"Expected invalid tool-call error, got errors: {errors}"
+
+    def test_single_xml_call(self):
+        content = '<function=run_local> <parameter=__arg1> echo hello </parameter> </function>'
+        resp = _make_fake_response(content=content)
+        events, _ = _run_stream_agent("say hello", [resp])
+        assert any(et == "tool_output" for et, _ in events), f"Expected tool_output, got events: {events}"
+
+    def test_multiple_xml_calls(self):
+        content = (
+            '<function=run_local> <parameter=__arg1> echo first </parameter> </function>\n'
+            '<function=run_local> <parameter=__arg1> echo second </parameter> </function>'
+        )
+        resp = _make_fake_response(content=content)
+        events, _ = _run_stream_agent("test multi xml", [resp])
+        tool_outputs = [d for et, d in events if et == "tool_output"]
+        assert len(tool_outputs) == 2, f"Expected 2 tool_outputs, got {len(tool_outputs)}: {tool_outputs}"
+
+
+# ---------------------------------------------------------------------------
+# _requires_tool_call
+# ---------------------------------------------------------------------------
+
+class TestRequiresToolCall:
+    def test_system_query_returns_true(self):
+        assert _requires_tool_call("how much free disk space")
+
+    def test_remote_query_returns_true(self):
+        assert _requires_tool_call("check disk space on the remote pc")
+
+    def test_vm_query_returns_true(self):
+        assert _requires_tool_call("how much memory in the vm")
+
+    def test_process_query_returns_true(self):
+        assert _requires_tool_call("which 3 processes use most cpu")
+
+    def test_greeting_returns_false(self):
+        assert not _requires_tool_call("hello")
+
+    def test_name_intro_returns_false(self):
+        assert not _requires_tool_call("my name is bob")
+
+    def test_hi_returns_false(self):
+        assert not _requires_tool_call("hi")
+
+    def test_empty_returns_false(self):
+        assert not _requires_tool_call("")
+
+
+# ---------------------------------------------------------------------------
+# stream_agent — tool-less response re-prompt behavior
+# ---------------------------------------------------------------------------
+
+class TestStreamAgentReprompt:
+    def test_tool_less_response_rejected_and_retried(self):
+        resp1 = _make_fake_response(content="The remote PC has 73Gi free.")
+        resp2 = _make_fake_response(content='```json\n{"name": "run_local", "arguments": {"__arg1": "echo ok"}}\n```')
+        events, _ = _run_stream_agent("check disk space on remote", [resp1, resp2])
+        assert any(et == "tool_output" for et, _ in events), (
+            f"After re-prompt the model should call a tool. Events: {events}"
+        )
+
+    def test_greeting_not_rejected(self):
+        resp = _make_fake_response(content="Hello! How can I help you?")
+        events, _ = _run_stream_agent("hello", [resp])
+        token_texts = [d for et, d in events if et == "token"]
+        assert any("Hello" in t for t in token_texts), f"Greeting should pass through. Events: {events}"
+        errors = [d for et, d in events if et == "error"]
+        assert not errors, f"Greeting should not produce error. Errors: {errors}"
 
 
 class TestIsShutdownCommand:

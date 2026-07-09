@@ -238,19 +238,74 @@ def find_desktop_exec(name: str) -> str | None:
     return None
 
 
+_MACOS_APP_DIRS = [
+    Path("/Applications"),
+    Path("/System/Applications"),
+]
+
+
+def _find_app_on_macos(name: str) -> str | None:
+    name_lower = name.lower().strip()
+    if not name_lower:
+        return None
+
+    for app_dir in _MACOS_APP_DIRS:
+        if not app_dir.is_dir():
+            continue
+        try:
+            for p in app_dir.iterdir():
+                if p.suffix != ".app":
+                    continue
+                if p.stem.lower() == name_lower:
+                    return p.stem
+        except PermissionError:
+            continue
+
+    best = None
+    for app_dir in _MACOS_APP_DIRS:
+        if not app_dir.is_dir():
+            continue
+        try:
+            for p in app_dir.iterdir():
+                if p.suffix != ".app":
+                    continue
+                stem = p.stem
+                sl = stem.lower()
+                if name_lower in sl or sl in name_lower:
+                    if best is None or len(stem) < len(best):
+                        best = stem
+        except PermissionError:
+            continue
+
+    return best
+
+
 def open_app(target: str) -> str:
-    if sys.platform == "darwin":
+    def _try_open(name: str) -> str | None:
         try:
             r = subprocess.run(
-                ["open", "-a", target],
+                ["open", "-a", name],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=10,
             )
             if r.returncode == 0:
-                return f"Opened {target}"
+                return f"Opened {name}"
         except Exception:
             pass
+        return None
+
+    if sys.platform == "darwin":
+        result = _try_open(target)
+        if result:
+            return result
+
+        found = _find_app_on_macos(target)
+        if found and found.lower() != target.lower():
+            result = _try_open(found)
+            if result:
+                return result
+
     exec_cmd = find_desktop_exec(target)
     if exec_cmd:
         try:
