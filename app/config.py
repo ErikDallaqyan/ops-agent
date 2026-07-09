@@ -42,8 +42,7 @@ class Config:
     api_key: str = os.environ.get("ITSM_API_KEY", "ollama")
     api_timeout: int = 120
 
-    demo_model: str = os.environ.get("ITSM_DEMO_MODEL", "qwen3-coder-30b-a3b")
-    core_model: str = os.environ.get("ITSM_CORE_MODEL", "qwen3-coder-30b-a3b")
+    model: str = os.environ.get("ITSM_MODEL", "qwen2.5-coder:14b")
     max_tokens: int = _safe_int(os.environ.get("ITSM_MAX_TOKENS", "8192"), 8192)
 
     rblox_command: str = "rblox"

@@ -31,7 +31,7 @@ CORE_PREFIX = "core:"
 _DELETE_RE = re.compile(
     r'(?:delete|remove|erase|clear|empty|trash)\s+(?:(?:all|every)\s+)?'
     r'(?:files?\s+(?:in|from|inside)\s+)?'
-    r'(.+)',
+    r'(\S+)',
     re.IGNORECASE,
 )
 
@@ -224,7 +224,7 @@ class TuiApp(App):
             with Container(id="input-container"):
                 yield Input(id="input", placeholder="Ask anything... 'check disk space'")
             yield Static(
-                f"[bold #3366cc]Model[/bold #3366cc] · [bold white]{config.demo_model}[/bold white] · [#666666]{_provider_label()}[/#666666]",
+                f"[bold #3366cc]Model[/bold #3366cc] · [bold white]{config.model}[/bold white] · [#666666]{_provider_label()}[/#666666]",
                 id="status-row",
             )
             with Horizontal(id="tip-line"):
@@ -298,7 +298,7 @@ class TuiApp(App):
     def _restore_status_row(self) -> None:
         try:
             self.query_one("#status-row", Static).update(
-                f"[bold #3366cc]Model[/bold #3366cc] · [bold white]{config.demo_model}[/bold white] · [#666666]{_provider_label()}[/#666666]"
+                f"[bold #3366cc]Model[/bold #3366cc] · [bold white]{config.model}[/bold white] · [#666666]{_provider_label()}[/#666666]"
             )
         except Exception:
             pass
@@ -348,14 +348,19 @@ class TuiApp(App):
             _trim_conversation(self._history)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        if self._busy:
-            return
-
         line = event.value.strip()
         input_widget = self.query_one("#input", Input)
         input_widget.value = ""
 
         if not line:
+            return
+
+        if line == "cancel":
+            self._session.cancel_requested.set()
+            self._log_write("[dim]Cancelling...[/dim]")
+            return
+
+        if self._busy:
             return
 
         self._log_write(f"[dim]> {rich_escape(line)}[/dim]")
@@ -408,19 +413,20 @@ class TuiApp(App):
         except Exception as e:
             self.call_from_thread(self._log_write, f"[bold red]CRASHED:[/bold red] {rich_escape(str(e))}")
         finally:
+            self._session.cancel_requested.set()
             with self._history_lock:
                 self._history[:] = history
             self.call_from_thread(self._flush_and_reenable, self._last_chat)
 
-def _construct_command(self, text: str) -> str | None:
-    m = _DELETE_RE.match(text.strip())
-    if not m:
-        return None
-    path = m.group(1).strip().rstrip(".,!?")
-    if not (path.startswith("~/") or path.startswith("/") or path.startswith(".")):
-        return None
-    if any(kw in path.lower() for kw in (" on the ", " in the ", " from the ")):
-        return None
+    def _construct_command(self, text: str) -> str | None:
+        m = _DELETE_RE.match(text.strip())
+        if not m:
+            return None
+        path = m.group(1).strip().rstrip(".,!?")
+        if not (path.startswith("~/") or path.startswith("/") or path.startswith(".")):
+            return None
+        if any(kw in path.lower() for kw in (" on the ", " in the ", " from the ")):
+            return None
         resolved = os.path.realpath(os.path.expanduser(path))
         home = os.path.realpath(os.path.expanduser("~"))
         tmp = os.path.realpath("/tmp")
@@ -492,19 +498,25 @@ def _construct_command(self, text: str) -> str | None:
                     chat_tokens.append(data)
                 elif event_type == "tool_output":
                     tool_outputs.append(data)
-                    self.call_from_thread(self._log_write, data)
+                    if len(data.splitlines()) <= 12:
+                        self.call_from_thread(self._log_write, data)
                 elif event_type == "error":
                     error = data
                 elif event_type == "done":
                     result = data
 
             chat_response = "".join(chat_tokens).strip()
+            chat_response = "".join(chat_tokens).strip()
             cleaned_chat = ""
             if chat_response:
                 chat_response = strip_non_english_prefix(strip_shell_prompt(chat_response))
                 cleaned_chat = chat_response
             elif tool_outputs:
-                cleaned_chat = tool_outputs[-1]
+                last_lines = tool_outputs[-1].splitlines()
+                if len(last_lines) <= 3:
+                    cleaned_chat = tool_outputs[-1]
+                else:
+                    cleaned_chat = "(done)"
 
             self._last_chat = cleaned_chat
 

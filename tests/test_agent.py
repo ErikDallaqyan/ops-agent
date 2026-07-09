@@ -411,6 +411,29 @@ class TestParseJsonToolCall:
         assert args["__arg1"] == "ls"
         assert args["__arg2"] == "-la"
 
+    def test_json_inside_chat_text_returns_none(self):
+        tool_map = {"run_local": None}
+        content = (
+            'Disk space on this machine:\n'
+            '```\n{"name": "run_local", "arguments": {"__arg1": "df -h"}}\n```\n'
+            'Filesystem Size Used...\n'
+        )
+        assert _parse_json_tool_call(content, tool_map) is None
+
+    def test_json_code_fence_with_trailing_text(self):
+        tool_map = {"run_local": None}
+        content = (
+            '```json\n'
+            '{"name": "run_local", "arguments": {"__arg1": "df -h"}}\n'
+            '```\n'
+            'This command will show disk space.\n'
+        )
+        result = _parse_json_tool_call(content, tool_map)
+        assert result is not None
+        name, args = result
+        assert name == "run_local"
+        assert args["__arg1"] == "df -h"
+
 
 class TestIsShutdownCommand:
     def test_shutdown_sudo(self):

@@ -1,5 +1,6 @@
 import json
 import re
+import threading
 from pathlib import Path
 
 from langchain_openai import ChatOpenAI
@@ -13,41 +14,25 @@ from app.prompts import build_interpreter_system_prompt
 
 def _parse_json_tool_call(content: str, tool_map: dict) -> tuple | None:
     raw = content.strip()
-    if raw.startswith("```"):
+
+    code_fence = "```"
+    if raw.startswith(code_fence):
         first_nl = raw.find("\n")
         if first_nl != -1:
             raw = raw[first_nl + 1:]
-        if raw.endswith("```"):
-            raw = raw[:-3].strip()
+        close_pos = raw.rfind(code_fence)
+        if close_pos != -1:
+            raw = raw[:close_pos].strip()
+    elif not raw.startswith("{"):
+        return None
 
     try:
         obj = json.loads(raw)
     except json.JSONDecodeError:
-        pass
-    else:
-        if isinstance(obj, dict) and isinstance(obj.get("name"), str) and isinstance(obj.get("arguments"), dict):
-            if obj["name"] in tool_map:
-                return obj["name"], obj["arguments"]
         return None
-
-    brace_start = raw.find("{")
-    if brace_start == -1:
-        return None
-    depth = 0
-    for i in range(brace_start, len(raw)):
-        if raw[i] == "{":
-            depth += 1
-        elif raw[i] == "}":
-            depth -= 1
-            if depth == 0:
-                try:
-                    obj = json.loads(raw[brace_start : i + 1])
-                except json.JSONDecodeError:
-                    return None
-                if isinstance(obj, dict) and isinstance(obj.get("name"), str) and isinstance(obj.get("arguments"), dict):
-                    if obj["name"] in tool_map:
-                        return obj["name"], obj["arguments"]
-                return None
+    if isinstance(obj, dict) and isinstance(obj.get("name"), str) and isinstance(obj.get("arguments"), dict):
+        if obj["name"] in tool_map:
+            return obj["name"], obj["arguments"]
     return None
 
 
@@ -77,7 +62,7 @@ def stream_agent(command: str,
     session.cancel_requested.clear()
 
     llm = ChatOpenAI(
-        model=config.demo_model,
+        model=config.model,
         base_url=config.api_base,
         api_key=config.api_key,
         temperature=0.0,
@@ -104,10 +89,29 @@ def stream_agent(command: str,
             yield ("error", "Cancelled")
             return
 
-        try:
-            response = llm_with_tools.invoke(messages)
-        except Exception as e:
-            yield ("error", f"LLM call failed: {e}")
+        response = None
+        invoke_error = None
+        done = threading.Event()
+
+        def _invoke():
+            nonlocal response, invoke_error
+            try:
+                response = llm_with_tools.invoke(messages)
+            except Exception as e:
+                invoke_error = str(e)
+            finally:
+                done.set()
+
+        t = threading.Thread(target=_invoke, daemon=True)
+        t.start()
+
+        while not done.is_set():
+            if session.cancel_requested.wait(timeout=0.5):
+                yield ("error", "Cancelled")
+                return
+
+        if invoke_error:
+            yield ("error", f"LLM call failed: {invoke_error}")
             return
 
         messages.append(response)
@@ -176,14 +180,16 @@ def stream_agent(command: str,
             return
 
         if last_tool_output:
+            output_lines = last_tool_output.splitlines()
+            fallback = last_tool_output if len(output_lines) <= 3 else "(done)"
             result = OrchestrationResult(
                 command=command,
-                actions=[Action(type=ActionType.CHAT, target=last_tool_output)],
+                actions=[Action(type=ActionType.CHAT, target=fallback)],
                 success=True,
                 raw_response=last_tool_output,
                 tool_outputs=[],
             )
-            yield ("token", last_tool_output)
+            yield ("token", fallback)
             yield ("done", result)
             return
 

@@ -16,8 +16,7 @@ LLM-powered ITSM assistant for macOS. Uses a LangChain agent loop with tools for
 
 | Role | Model |
 |------|-------|
-| Demo (PC Orchestration) | `qwen3-coder-30b-a3b` |
-| Core (SRE Analyzer) | `qwen3-coder-30b-a3b` |
+| All | `qwen2.5-coder:14b` |
 
 Configure in `app/config.py`.
 
@@ -56,8 +55,7 @@ Copy `.env.example` to `.env` and configure:
 ```
 ITSM_API_BASE=http://localhost:8082/v1
 ITSM_API_KEY=ollama
-ITSM_DEMO_MODEL=qwen3-coder-30b-a3b
-ITSM_CORE_MODEL=qwen3-coder-30b-a3b
+ITSM_MODEL=qwen2.5-coder:14b
 ITSM_SSH_HOST=    # Linux jump host IP/hostname
 ITSM_SSH_USER=    # SSH user on the jump host
 ITSM_VM_NAME=itsm-vm       # QEMU/KVM VM name managed via virsh

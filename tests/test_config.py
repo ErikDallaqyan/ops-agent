@@ -5,14 +5,12 @@ def test_constructor_overrides():
     c = Config(
         api_base="http://custom:8080/v1",
         api_key="custom-key",
-        demo_model="test-model",
-        core_model="test-core",
+        model="test-model",
         max_tokens=4096,
     )
     assert c.api_base == "http://custom:8080/v1"
     assert c.api_key == "custom-key"
-    assert c.demo_model == "test-model"
-    assert c.core_model == "test-core"
+    assert c.model == "test-model"
     assert c.max_tokens == 4096
 
 

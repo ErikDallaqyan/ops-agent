@@ -241,10 +241,14 @@ def find_desktop_exec(name: str) -> str | None:
 def open_app(target: str) -> str:
     if sys.platform == "darwin":
         try:
-            subprocess.Popen(["open", "-a", target],
-                             stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL)
-            return f"Opened {target}"
+            r = subprocess.run(
+                ["open", "-a", target],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+            if r.returncode == 0:
+                return f"Opened {target}"
         except Exception:
             pass
     exec_cmd = find_desktop_exec(target)
@@ -273,23 +277,28 @@ def search_browser(query: str) -> str:
     url = f"https://www.google.com/search?q={urllib.parse.quote(query)}"
     if sys.platform == "darwin":
         try:
-            subprocess.Popen(["open", url])
-            return f"Searched for {query}"
-        except Exception as e:
-            return f"Error: {e}"
+            r = subprocess.run(["open", url], timeout=5)
+            if r.returncode == 0:
+                return f"Searched for {query}"
+        except Exception:
+            pass
+        return "Error: could not open browser"
     browser = shutil.which("xdg-open")
     if browser:
         try:
-            subprocess.Popen([browser, url])
-            return f"Searched for {query}"
+            r = subprocess.run([browser, url], timeout=5)
+            if r.returncode == 0:
+                return f"Searched for {query}"
         except Exception:
             pass
     browser = shutil.which("x-www-browser") or "x-www-browser"
     try:
-        subprocess.Popen([browser, url])
-        return f"Searched for {query}"
-    except Exception as e:
-        return f"Error: {e}"
+        r = subprocess.run([browser, url], timeout=5)
+        if r.returncode == 0:
+            return f"Searched for {query}"
+    except Exception:
+        pass
+    return "Error: could not open browser"
 
 
 def calc(expression: str) -> str:

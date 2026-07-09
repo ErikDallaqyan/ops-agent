@@ -10,7 +10,7 @@ def _call_llm(output: str) -> str:
         truncated += f"\n[NOTE: Output was truncated to {config.max_output_chars} characters]"
     user_content = f"Analyze this rblox test output:\n\n{truncated}"
     return ask(
-        model=config.core_model,
+        model=config.model,
         messages=[
             {"role": "system", "content": ANALYZER_SYSTEM_PROMPT},
             {"role": "user", "content": user_content},

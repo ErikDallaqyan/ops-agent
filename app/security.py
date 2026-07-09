@@ -166,6 +166,9 @@ def _needs_confirmation(command: str) -> bool:
     if "`" in command or "$(" in command:
         return True
 
+    if _has_chaining_outside_quotes(command):
+        return True
+
     try:
         parts = shlex.split(command)
     except ValueError:
@@ -183,8 +186,6 @@ def _needs_confirmation(command: str) -> bool:
         segments = _split_pipeline(command)
         for segment in segments:
             if _command_is_destructive(segment):
-                return True
-            if _has_chaining_outside_quotes(segment):
                 return True
             if re.search(r"(?<!\w)\d*[<>]", segment):
                 return True
