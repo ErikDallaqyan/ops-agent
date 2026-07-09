@@ -18,6 +18,7 @@ def _trim_history(history: list[dict]) -> list[dict]:
 
 def _build_messages(history: list[dict] | None, command: str) -> list:
     from langchain_core.messages import HumanMessage, AIMessage, SystemMessage, ToolMessage
+    import uuid
     messages = []
     if history:
         for msg in _trim_history(history):
@@ -30,6 +31,7 @@ def _build_messages(history: list[dict] | None, command: str) -> list:
             elif role == "user":
                 messages.append(HumanMessage(content=content))
             elif role == "tool":
-                messages.append(ToolMessage(content=content, tool_call_id="history"))
+                tid = msg.get("tool_call_id") or str(uuid.uuid4())
+                messages.append(ToolMessage(content=content, tool_call_id=tid))
     messages.append(HumanMessage(command))
     return messages

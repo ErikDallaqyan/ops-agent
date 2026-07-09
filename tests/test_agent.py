@@ -4,7 +4,7 @@ import pytest
 
 from app.agent import _parse_json_tool_call
 from app.session import SessionState
-from app.tools.base import execute_vm, get_vm_ip
+from app.tools.base import execute_vm, get_vm_ip, _is_shutdown_command
 from app.tools.registry import make_tools
 
 
@@ -72,6 +72,14 @@ class TestGetVmIp:
         with self._SSH_PATCH, patch("app.tools.base.execute_remote", return_value="Error: SSH command timed out"):
             ip = get_vm_ip(session)
         assert ip.startswith("Error:")
+
+    def test_constructed_command_uses_sudo_system(self):
+        session = SessionState()
+        with self._SSH_PATCH, patch("app.tools.base.execute_remote", return_value=_VIRSH_OUTPUT_WITH_IP) as mock_exec:
+            get_vm_ip(session)
+        cmd = mock_exec.call_args[0][0]
+        assert "sudo virsh --connect qemu:///system domifaddr itsm-vm" in cmd
+        assert "qemu:///session" not in cmd
 
 
 # ---------------------------------------------------------------------------
@@ -402,6 +410,44 @@ class TestParseJsonToolCall:
         name, args = result
         assert args["__arg1"] == "ls"
         assert args["__arg2"] == "-la"
+
+
+class TestIsShutdownCommand:
+    def test_shutdown_sudo(self):
+        assert _is_shutdown_command("sudo shutdown -h now")
+
+    def test_reboot_sudo(self):
+        assert _is_shutdown_command("sudo reboot")
+
+    def test_poweroff_sudo(self):
+        assert _is_shutdown_command("sudo poweroff")
+
+    def test_systemctl_poweroff_sudo(self):
+        assert _is_shutdown_command("sudo systemctl poweroff")
+
+    def test_systemctl_reboot_sudo(self):
+        assert _is_shutdown_command("sudo systemctl reboot")
+
+    def test_halt_sudo(self):
+        assert _is_shutdown_command("sudo halt")
+
+    def test_not_shutdown(self):
+        assert not _is_shutdown_command("ls -la")
+
+    def test_not_shutdown_sudo(self):
+        assert not _is_shutdown_command("sudo apt update")
+
+    def test_virsh_not_shutdown(self):
+        assert not _is_shutdown_command("sudo virsh start itsm-vm")
+
+    def test_empty_string(self):
+        assert not _is_shutdown_command("")
+
+    def test_plain_shutdown(self):
+        assert _is_shutdown_command("shutdown")
+
+    def test_plain_poweroff(self):
+        assert _is_shutdown_command("poweroff")
 
 
 

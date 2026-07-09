@@ -19,7 +19,7 @@ from app.config import config
 from app.models import Srerun
 from app.agent import stream_agent
 from app.session import SessionState
-from app.orchestrator.interpreter import is_tool_call, strip_shell_prompt, strip_non_english_prefix
+from app.orchestrator.interpreter import strip_shell_prompt, strip_non_english_prefix
 from app.prompts import INTERPRETER_SYSTEM_PROMPT, ANALYZER_SYSTEM_PROMPT
 from app.sre.runner import run_rblox
 from app.sre.analyzer import analyze
@@ -43,7 +43,7 @@ def _provider_label() -> str:
     return "Remote"
 
 
-def _trim_history(history: list[dict]) -> list[dict]:
+def _trim_conversation(history: list[dict]) -> list[dict]:
     if len(history) > config.conversation_max_entries:
         history[:] = history[-config.conversation_max_entries:]
     total = 0
@@ -280,19 +280,6 @@ class TuiApp(App):
         log.write(text)
         self._force_repaint()
 
-    def _stream_update(self, text: str) -> None:
-        if is_tool_call(text):
-            return
-        try:
-            log = self.query_one("#log", AutoCopyRichLog)
-            log.clear()
-            for line in self._log_buffer:
-                log.write(line)
-            log.write(f"[#444444]{rich_escape(word_wrap(text, self._wrap_width))}[/#444444]")
-            self._force_repaint()
-        except Exception:
-            pass
-
     def _stream_finalize(self, text: str) -> None:
         try:
             wrapped = rich_escape(word_wrap(text, self._wrap_width))
@@ -358,7 +345,7 @@ class TuiApp(App):
     def _history_append(self, entries: list[dict]) -> None:
         with self._history_lock:
             self._history.extend(entries)
-            _trim_history(self._history)
+            _trim_conversation(self._history)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if self._busy:
@@ -421,15 +408,27 @@ class TuiApp(App):
         except Exception as e:
             self.call_from_thread(self._log_write, f"[bold red]CRASHED:[/bold red] {rich_escape(str(e))}")
         finally:
+            with self._history_lock:
+                self._history[:] = history
             self.call_from_thread(self._flush_and_reenable, self._last_chat)
 
-    def _construct_command(self, text: str) -> str | None:
-        m = _DELETE_RE.match(text.strip())
-        if m:
-            path = m.group(1).strip().rstrip(".,!?")
-            if path.startswith("~/") or path.startswith("/") or path.startswith("."):
-                return f"rm -rf {path}"
+def _construct_command(self, text: str) -> str | None:
+    m = _DELETE_RE.match(text.strip())
+    if not m:
         return None
+    path = m.group(1).strip().rstrip(".,!?")
+    if not (path.startswith("~/") or path.startswith("/") or path.startswith(".")):
+        return None
+    if any(kw in path.lower() for kw in (" on the ", " in the ", " from the ")):
+        return None
+        resolved = os.path.realpath(os.path.expanduser(path))
+        home = os.path.realpath(os.path.expanduser("~"))
+        tmp = os.path.realpath("/tmp")
+        if not (resolved.startswith(home + os.sep) or resolved.startswith(tmp + os.sep)):
+            return None
+        if resolved == home:
+            return None
+        return f"rm -rf {path}"
 
     def _run_demo(self, command: str, history: list[dict]) -> None:
         original_cmd = command[len(DEMO_PREFIX):].strip()
@@ -452,10 +451,11 @@ class TuiApp(App):
                 with self._history_lock:
                     history.append({"role": "user", "content": f"confirm: {cmd}"})
                     history.append({"role": "assistant", "content": out})
-                    _trim_history(history)
-                self._last_chat = out
+                    _trim_conversation(history)
+                self._last_chat = ""
                 return
             self.call_from_thread(self._log_write, "[dim]No command pending confirmation.[/dim]")
+            self._last_chat = ""
             return
 
         constructed = self._construct_command(original_cmd)
@@ -468,14 +468,15 @@ class TuiApp(App):
                 with self._history_lock:
                     history.append({"role": "user", "content": constructed})
                     history.append({"role": "assistant", "content": out})
-                    _trim_history(history)
-                self._last_chat = out
+                    _trim_conversation(history)
+                self._last_chat = ""
                 return
             self._session.pending_command = constructed
             self._session.pending_target = "local"
             self.call_from_thread(self._log_write,
                 "[bold yellow]BLOCKED: This command modifies the filesystem or system state.[/bold yellow]")
             self.call_from_thread(self._log_write, "[dim]Type 'confirm' to proceed.[/dim]")
+            self._last_chat = ""
             return
 
         for attempt in range(max_retries):
@@ -529,7 +530,7 @@ class TuiApp(App):
                                 output = output[:1000] + "\n[truncated]"
                             parts.append(output)
                         history.append({"role": "tool", "content": "\n".join(parts)})
-                    _trim_history(history)
+                    _trim_conversation(history)
 
             break
         else:

@@ -1,11 +1,5 @@
 import re
 
-from langchain_core.messages import AIMessage, ToolMessage
-
-from app.agent import run_agent
-from app.session import SessionState
-from app.models import Action, ActionType, OrchestrationResult
-
 
 _TOOL_NAMES = "|".join([
     "run_local", "confirm", "run_remote", "run_vm",
@@ -67,55 +61,3 @@ def strip_tool_call_tags(text: str) -> str:
 
 def is_tool_call(content: str) -> bool:
     return bool(_TOOL_CALL_RE.search(content))
-
-
-def _extract_from_messages(messages: list) -> tuple[list[Action], list[str]]:
-    tool_outputs = []
-    final_chat = None
-    for msg in messages:
-        if isinstance(msg, ToolMessage):
-            tool_outputs.append(msg.content)
-        elif isinstance(msg, AIMessage) and msg.content:
-            tc = getattr(msg, "tool_calls", None) or []
-            cleaned = strip_tool_call_tags(msg.content)
-            if not tc and cleaned:
-                final_chat = cleaned
-    actions = []
-    if final_chat:
-        actions.append(Action(type=ActionType.CHAT, target=final_chat))
-    elif tool_outputs:
-        actions.append(Action(type=ActionType.CHAT, target="(tool output, no chat response)"))
-    return actions, tool_outputs
-
-
-def interpret(command: str, history: list[dict] | None = None,
-              session: SessionState | None = None) -> OrchestrationResult:
-    try:
-        result = run_agent(command, history, session)
-        messages = result.get("messages", [])
-        actions, tool_outputs = _extract_from_messages(messages)
-        chat_text = actions[0].target if actions else ""
-        if not actions and not tool_outputs:
-            return OrchestrationResult(
-                command=command,
-                actions=[],
-                success=True,
-                raw_response="",
-                tool_outputs=[],
-            )
-
-        return OrchestrationResult(
-            command=command,
-            actions=actions,
-            success=True,
-            raw_response=chat_text,
-            tool_outputs=tool_outputs,
-        )
-    except Exception as e:
-        return OrchestrationResult(
-            command=command,
-            actions=[],
-            success=False,
-            error=f"[{type(e).__name__}] {e}",
-            raw_response=str(e),
-        )

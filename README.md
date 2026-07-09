@@ -1,11 +1,11 @@
 # itsm-agent
 
-LLM-powered ITSM assistant for macOS. Uses a LangChain ReAct agent with tools for PC orchestration, VM management, and SRE test analysis. Fully local.
+LLM-powered ITSM assistant for macOS. Uses a LangChain agent loop with tools for PC orchestration, VM management, and SRE test analysis. Fully local.
 
 ## Stack
 
 - **Python 3.11+**
-- **LangChain** — agent framework (`create_agent`, tool binding)
+- **LangChain** — agent loop (tool binding, streaming)
 - **OpenAI-compatible API** (Ollama / llama.cpp / vLLM)
 - **Textual** — TUI interface
 - **pyautogui** — keyboard/mouse control
@@ -95,9 +95,14 @@ Mac (run_local) ──SSH──→ Linux host (run_remote) ──SSH ProxyJump�
 ### VM management flow
 
 The LLM automatically handles the lifecycle:
-- **Start/stop/status** → `run_remote` with `virsh --connect qemu:///session`
+- **Start/stop/status** → `run_remote` with `sudo virsh --connect qemu:///system`
 - **Commands inside the VM** → `run_vm` (disk, memory, processes, etc.)
 - **VM not running?** The LLM detects the error from `get_vm_ip` and falls back to starting the VM first.
+
+> **Prerequisite:** The Linux host's SSH user needs passwordless sudo for `virsh`. Add to `/etc/sudoers.d/itsm-virsh`:
+> ```
+> ero ALL=(ALL) NOPASSWD: /usr/bin/virsh
+> ```
 
 ## Project Structure
 

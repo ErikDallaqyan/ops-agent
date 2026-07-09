@@ -1,9 +1,7 @@
 import json
 import re
-from typing import Any
 from pathlib import Path
 
-from langchain.agents import create_agent
 from langchain_openai import ChatOpenAI
 
 from app.config import config
@@ -13,61 +11,59 @@ from app.tools import make_tools
 from app.prompts import build_interpreter_system_prompt
 
 
-_JSON_TOOL_RE = re.compile(
-    r'(?:```(?:json)?\s*)?\{\s*"name"\s*:\s*"(.*?)"\s*,\s*"arguments"\s*:\s*\{(.*?)\}\s*\}(?:\s*```)?',
-    re.DOTALL,
-)
-
-
 def _parse_json_tool_call(content: str, tool_map: dict) -> tuple | None:
-    m = _JSON_TOOL_RE.search(content)
-    if not m:
+    raw = content.strip()
+    if raw.startswith("```"):
+        first_nl = raw.find("\n")
+        if first_nl != -1:
+            raw = raw[first_nl + 1:]
+        if raw.endswith("```"):
+            raw = raw[:-3].strip()
+
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError:
+        pass
+    else:
+        if isinstance(obj, dict) and isinstance(obj.get("name"), str) and isinstance(obj.get("arguments"), dict):
+            if obj["name"] in tool_map:
+                return obj["name"], obj["arguments"]
         return None
-    tool_name = m.group(1)
+
+    brace_start = raw.find("{")
+    if brace_start == -1:
+        return None
+    depth = 0
+    for i in range(brace_start, len(raw)):
+        if raw[i] == "{":
+            depth += 1
+        elif raw[i] == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    obj = json.loads(raw[brace_start : i + 1])
+                except json.JSONDecodeError:
+                    return None
+                if isinstance(obj, dict) and isinstance(obj.get("name"), str) and isinstance(obj.get("arguments"), dict):
+                    if obj["name"] in tool_map:
+                        return obj["name"], obj["arguments"]
+                return None
+    return None
+
+
+def _execute_tool(tool_name: str, tool_args: dict, tool_map: dict) -> tuple:
     if tool_name not in tool_map:
-        return None
-    args_raw = m.group(2).strip()
-    tool_args: dict = {}
-    for kv in re.finditer(r'"(.*?)"\s*:\s*"(.*?)"(?:,|$)', args_raw):
-        key, val = kv.group(1), kv.group(2)
-        val = val.replace('\\"', '"').replace("\\n", "\n")
-        tool_args[key] = val
-    return tool_name, tool_args
-
-
-def build_agent(session: SessionState) -> Any:
-    llm = ChatOpenAI(
-        model=config.demo_model,
-        base_url=config.api_base,
-        api_key=config.api_key,
-        temperature=0.0,
-        timeout=config.api_timeout,
-        max_retries=2,
-        max_tokens=config.max_tokens,
-    )
-    tools = make_tools(session)
-    system_prompt = build_interpreter_system_prompt(str(Path.home()))
-    session._agent = create_agent(
-        model=llm,
-        tools=tools,
-        system_prompt=system_prompt,
-    )
-    return session._agent
-
-
-def run_agent(command: str,
-              history: list[dict] | None = None,
-              session: SessionState | None = None) -> dict[str, Any]:
-    if session is None:
-        session = SessionState()
-    agent = build_agent(session)
-    messages = _build_messages(history, command)
-    for attempt in range(2):
-        result = agent.invoke({"messages": messages})
-        if attempt == 0 and not result.get("messages", []):
-            continue
-        return result
-    return result
+        return None, f"Unknown tool: {tool_name}"
+    func = tool_map[tool_name].func
+    try:
+        if tool_args:
+            arg = next(iter(tool_args.values()))
+            output = func(arg)
+        else:
+            output = func()
+    except Exception as e:
+        return None, f"Error: {e}"
+    return output, None
 
 
 def stream_agent(command: str,
@@ -94,8 +90,7 @@ def stream_agent(command: str,
     tool_map = {t.name: t for t in tools}
     llm_with_tools = llm.bind_tools(tools)
 
-    home_dir = str(Path.home())
-    system_prompt = build_interpreter_system_prompt(home_dir)
+    system_prompt = build_interpreter_system_prompt()
 
     messages = [SystemMessage(content=system_prompt)]
     messages.extend(_build_messages(history, command))
@@ -121,26 +116,15 @@ def stream_agent(command: str,
             for tc in response.tool_calls:
                 tool_name = tc["name"]
                 tool_args = tc.get("args", {})
+                tool_call_id = tc.get("id", "") if isinstance(tc, dict) else tc.id if hasattr(tc, "id") else ""
 
-                if tool_name not in tool_map:
-                    yield ("error", f"Unknown tool: {tool_name}")
+                output, err = _execute_tool(tool_name, tool_args, tool_map)
+                if err:
+                    yield ("error", err)
                     return
-
-                tool_func = tool_map[tool_name].func
-
-                try:
-                    if tool_args:
-                        arg = next(iter(tool_args.values()))
-                        output = tool_func(arg)
-                    else:
-                        output = tool_func()
-                except Exception as e:
-                    output = f"Error: {e}"
 
                 yield ("tool_output", output)
                 last_tool_output = output
-
-                tool_call_id = tc.get("id", "") if isinstance(tc, dict) else tc.id if hasattr(tc, "id") else ""
                 messages.append(ToolMessage(content=output, tool_call_id=tool_call_id))
 
             continue
@@ -156,15 +140,10 @@ def stream_agent(command: str,
                 tool_name = m.group(1)
                 tool_arg = m.group(2).strip()
 
-                if tool_name not in tool_map:
-                    yield ("error", f"Unknown tool: {tool_name}")
+                output, err = _execute_tool(tool_name, {"__arg1": tool_arg}, tool_map)
+                if err:
+                    yield ("error", err)
                     return
-
-                tool_func = tool_map[tool_name].func
-                try:
-                    output = tool_func(tool_arg)
-                except Exception as e:
-                    output = f"Error: {e}"
 
                 yield ("tool_output", output)
                 last_tool_output = output
@@ -174,15 +153,11 @@ def stream_agent(command: str,
             json_tool = _parse_json_tool_call(content, tool_map)
             if json_tool:
                 tool_name, tool_args = json_tool
-                tool_func = tool_map[tool_name].func
-                try:
-                    if tool_args:
-                        arg = next(iter(tool_args.values()))
-                        output = tool_func(arg)
-                    else:
-                        output = tool_func()
-                except Exception as e:
-                    output = f"Error: {e}"
+
+                output, err = _execute_tool(tool_name, tool_args, tool_map)
+                if err:
+                    yield ("error", err)
+                    return
 
                 yield ("tool_output", output)
                 last_tool_output = output
