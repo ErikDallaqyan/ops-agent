@@ -3,9 +3,9 @@ requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "itsm-agent"
+name = "ops-agent"
 version = "0.1.0"
-description = "LLM-powered ITSM assistant for macOS"
+description = "LLM-powered ops assistant for macOS"
 requires-python = ">=3.11"
 dependencies = [
     "langchain==1.3.11",

@@ -55,6 +55,14 @@ def _trim_conversation(history: list[dict]) -> list[dict]:
     return history
 
 
+_CODE_FENCE_RE = re.compile(r'^```\w*\n(.*)\n```\s*$', re.DOTALL)
+
+
+def _strip_outer_code_fence(text: str) -> str:
+    m = _CODE_FENCE_RE.match(text.strip())
+    return m.group(1).strip() if m else text.strip()
+
+
 def word_wrap(text: str, width: int | None = None) -> str:
     if width is None:
         width = shutil.get_terminal_size().columns
@@ -138,7 +146,7 @@ class AutoCopyRichLog(RichLog):
 
 
 class TuiApp(App):
-    TITLE = "itsm-agent"
+    TITLE = "ops-agent"
     BINDINGS = [
         ("page_up", "scroll_up"),
         ("page_down", "scroll_down"),
@@ -232,9 +240,9 @@ class TuiApp(App):
         now = time.time()
         if now - self._last_esc_time < 0.4:
             self._session.cancel_requested.set()
-            self._log_write("[dim]Cancelling...[/dim]")
+            self._log_write("[dim]Cancelling...[/dim]", escape=False)
         else:
-            self._log_write("[dim]Press Escape again to cancel[/dim]")
+            self._log_write("[dim]Press Escape again to cancel[/dim]", escape=False)
         self._last_esc_time = now
 
     def _reenable_input(self) -> None:
@@ -270,6 +278,7 @@ class TuiApp(App):
 
     def _stream_finalize(self, text: str) -> None:
         try:
+            text = _strip_outer_code_fence(text)
             if not text.strip():
                 return
             wrapped = word_wrap(text, self._wrap_width - 2)
@@ -343,9 +352,17 @@ class TuiApp(App):
         if not line:
             return
 
+        self._last_chat = ""
+
         if line == "cancel":
             self._session.cancel_requested.set()
-            self._log_write("[dim]Cancelling...[/dim]")
+            cmd = self._session.pending_command
+            if cmd:
+                self._session.pending_command = None
+                self._session.pending_target = "local"
+                self._log_write(f"[dim]Cancelled: {rich_escape(cmd)}[/dim]", escape=False)
+            else:
+                self._log_write("[dim]Cancelled.[/dim]", escape=False)
             return
 
         if self._busy:
@@ -358,15 +375,15 @@ class TuiApp(App):
         if line == "exit":
             self.exit()
         elif line == "prompt":
-            self._log_write("[bold]INTERPRETER SYSTEM PROMPT:[/bold]")
+            self._log_write("[bold]INTERPRETER SYSTEM PROMPT:[/bold]", escape=False)
             self._log_write(rich_escape(INTERPRETER_SYSTEM_PROMPT))
-            self._log_write("[bold]ANALYZER SYSTEM PROMPT:[/bold]")
+            self._log_write("[bold]ANALYZER SYSTEM PROMPT:[/bold]", escape=False)
             self._log_write(rich_escape(ANALYZER_SYSTEM_PROMPT))
         elif line == "help":
-            self._log_write(r"  [dim]\<command\>        PC control[/dim]")
-            self._log_write(f"  [dim]{rich_escape(CORE_PREFIX)}            Run rblox + analyze[/dim]")
-            self._log_write("  [dim]help             This[/dim]")
-            self._log_write("  [dim]exit             Quit[/dim]")
+            self._log_write(r"  [dim]\<command\>        PC control[/dim]", escape=False)
+            self._log_write(f"  [dim]{rich_escape(CORE_PREFIX)}            Run rblox + analyze[/dim]", escape=False)
+            self._log_write("  [dim]help             This[/dim]", escape=False)
+            self._log_write("  [dim]exit             Quit[/dim]", escape=False)
         elif line == "clear":
             self._log_buffer.clear()
             self.query_one("#log", AutoCopyRichLog).clear()
@@ -424,7 +441,14 @@ class TuiApp(App):
             return None
         if resolved == home:
             return None
-        return f"rm -rf {path}"
+        text_lower = text.strip().lower()
+        has_dir_hint = (
+            path.endswith("/") or
+            any(kw in text_lower for kw in ("directory", "folder", "recursive"))
+        )
+        if has_dir_hint:
+            return f"rm -rf {path}"
+        return f"rm {path}"
 
     def _run_demo(self, command: str, history: list[dict]) -> None:
         original_cmd = command[len(DEMO_PREFIX):].strip()
@@ -448,14 +472,28 @@ class TuiApp(App):
                     self.call_from_thread(self._log_write, f"[dim #888888]│ {rich_escape(line_out)}[/dim #888888]", escape=False)
                 self.call_from_thread(self._log_write, "[bold #ff8800]└──────────────────────────────────────────────────────[/bold #ff8800]", escape=False)
                 with self._history_lock:
+                    summary = out
+                    if out.startswith("Error:"):
+                        summary = f"Command failed: {cmd}"
+                    elif out in ("(no output)", ""):
+                        summary = f"Command executed successfully (no output): {cmd}"
                     history.append({"role": "user", "content": f"confirm: {cmd}"})
-                    history.append({"role": "assistant", "content": out})
+                    history.append({"role": "assistant", "content": summary})
                     _trim_conversation(history)
-                self._last_chat = ""
+                self._last_chat = summary
                 return
-            self.call_from_thread(self._log_write, "[dim]No command pending confirmation.[/dim]")
+            self.call_from_thread(self._log_write, "[dim]No command pending confirmation.[/dim]", escape=False)
             self._last_chat = ""
             return
+
+        # If a new non-confirm input arrives while a command is pending,
+        # cancel the stale one so the new command replaces it.
+        stale_cmd = self._session.pending_command
+        if stale_cmd:
+            self.call_from_thread(self._log_write,
+                f"[dim]Cancelled: {rich_escape(stale_cmd)}[/dim]", escape=False)
+            self._session.pending_command = None
+            self._session.pending_target = "local"
 
         constructed = self._construct_command(original_cmd)
         if constructed:
@@ -476,8 +514,8 @@ class TuiApp(App):
             self._session.pending_command = constructed
             self._session.pending_target = "local"
             self.call_from_thread(self._log_write,
-                "[bold yellow]BLOCKED: This command modifies the filesystem or system state.[/bold yellow]")
-            self.call_from_thread(self._log_write, "[dim]Type 'confirm' to proceed.[/dim]")
+                "[bold yellow]BLOCKED: This command modifies the filesystem or system state.[/bold yellow]", escape=False)
+            self.call_from_thread(self._log_write, "[dim]Type 'confirm' to proceed.[/dim]", escape=False)
             self._last_chat = ""
             return
 
@@ -521,11 +559,12 @@ class TuiApp(App):
             cleaned_chat = ""
             if chat_response:
                 chat_response = strip_non_english_prefix(strip_shell_prompt(chat_response))
-                cleaned_chat = chat_response
+                cleaned_chat = _strip_outer_code_fence(chat_response)
             elif tool_outputs:
-                last_lines = tool_outputs[-1].splitlines()
+                last_output = _strip_outer_code_fence(tool_outputs[-1])
+                last_lines = last_output.splitlines()
                 if len(last_lines) <= 3:
-                    cleaned_chat = tool_outputs[-1]
+                    cleaned_chat = last_output
                 else:
                     cleaned_chat = "(done)"
 

@@ -12,7 +12,14 @@ from app.session import SessionState
 
 
 _SHUTDOWN_COMMANDS = frozenset({
-    "shutdown", "reboot", "halt", "poweroff", "systemctl",
+    "shutdown", "reboot", "halt", "poweroff",
+})
+
+_SYSTEMCTL_SHUTDOWN_SUBCOMMANDS = frozenset({
+    "poweroff", "reboot", "halt", "shutdown",
+    "stop", "start", "restart", "reload",
+    "enable", "disable", "mask", "unmask",
+    "daemon-reload", "kill",
 })
 
 
@@ -65,11 +72,15 @@ def _is_shutdown_command(command: str) -> bool:
         return False
     if not parts:
         return False
+    if parts[0] == "sudo":
+        parts = parts[1:]
+    if not parts:
+        return False
     base = Path(parts[0]).name
     if base in _SHUTDOWN_COMMANDS:
         return True
-    if base == "sudo" and len(parts) > 1:
-        return Path(parts[1]).name in _SHUTDOWN_COMMANDS
+    if base == "systemctl" and len(parts) > 1:
+        return parts[1] in _SYSTEMCTL_SHUTDOWN_SUBCOMMANDS
     return False
 
 
@@ -110,7 +121,7 @@ def execute_remote(command: str, timeout_override: int | None = None) -> str:
                     return (
                         "Error: passwordless sudo not configured for shutdown commands. "
                         "Run this on the Linux host to fix:\n"
-                        f"echo '{line}' | sudo tee /etc/sudoers.d/itsm-shutdown"
+                        f"echo '{line}' | sudo tee /etc/sudoers.d/ops-shutdown"
                     )
                 return "Shutdown command sent"
             return f"Error: {err}"
@@ -149,7 +160,7 @@ def get_vm_ip(session: SessionState, force_refresh: bool = False) -> str:
             return ip
     return (
         "Error: could not determine VM IP (virsh domifaddr returned no ipv4 address"
-        " — is itsm-vm running?)"
+        " — is ops-vm running?)"
     )
 
 

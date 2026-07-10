@@ -38,21 +38,21 @@ def _safe_int(value: str, default: int) -> int:
 
 @dataclass
 class Config:
-    api_base: str = os.environ.get("ITSM_API_BASE", "http://localhost:8082/v1")
-    api_key: str = os.environ.get("ITSM_API_KEY", "ollama")
+    api_base: str = os.environ.get("OPS_API_BASE", "http://localhost:8082/v1")
+    api_key: str = os.environ.get("OPS_API_KEY", "ollama")
     api_timeout: int = 120
+    model: str = os.environ.get("OPS_MODEL", "qwen2.5-coder:14b")
 
-    model: str = os.environ.get("ITSM_MODEL", "qwen2.5-coder:14b")
-    max_tokens: int = _safe_int(os.environ.get("ITSM_MAX_TOKENS", "8192"), 8192)
+    max_tokens: int = _safe_int(os.environ.get("OPS_MAX_TOKENS", "8192"), 8192)
 
     rblox_command: str = "rblox"
     rblox_args: list[str] = field(default_factory=lambda: ["--all"])
     rblox_timeout: int = 300
     max_output_chars: int = 50000
 
-    ssh_host: str = os.environ.get("ITSM_SSH_HOST", "")
-    ssh_user: str = os.environ.get("ITSM_SSH_USER", "")
-    ssh_port: int = _safe_int(os.environ.get("ITSM_SSH_PORT", "22"), 22)
+    ssh_host: str = os.environ.get("OPS_SSH_HOST", "")
+    ssh_user: str = os.environ.get("OPS_SSH_USER", "")
+    ssh_port: int = _safe_int(os.environ.get("OPS_SSH_PORT", "22"), 22)
     ssh_timeout: int = 15
     ssh_command_timeout: int = 30
 
@@ -77,21 +77,21 @@ class Config:
     max_log_lines: int = 200
     version: str = "v0.1.0"
 
-    log_dir: str = os.environ.get("ITSM_LOG_DIR", "app/logs")
+    log_dir: str = os.environ.get("OPS_LOG_DIR", "app/logs")
 
-    vm_name: str = os.environ.get("ITSM_VM_NAME", "itsm-vm")
-    vm_ssh_user: str = os.environ.get("ITSM_VM_SSH_USER", "")
-    vm_ssh_port: int = _safe_int(os.environ.get("ITSM_VM_SSH_PORT", "22"), 22)
+    vm_name: str = os.environ.get("OPS_VM_NAME", "ops-vm")
+    vm_ssh_user: str = os.environ.get("OPS_VM_SSH_USER", "")
+    vm_ssh_port: int = _safe_int(os.environ.get("OPS_VM_SSH_PORT", "22"), 22)
     vm_command_timeout: int = 45
     vm_ip_discovery_timeout: int = 15
 
     def check_ssh_config(self) -> None:
         if (self.ssh_host and not self.ssh_user) or (self.ssh_user and not self.ssh_host):
-            raise ValueError("Invalid SSH configuration: both ITSM_SSH_HOST and ITSM_SSH_USER must be set")
+            raise ValueError("Invalid SSH configuration: both OPS_SSH_HOST and OPS_SSH_USER must be set")
 
     def check_vm_config(self) -> None:
         if not self.vm_ssh_user:
-            raise ValueError("ITSM_VM_SSH_USER must be set to use VM tools")
+            raise ValueError("OPS_VM_SSH_USER must be set to use VM tools")
 
 
 config = Config()

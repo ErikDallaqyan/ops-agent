@@ -1,5 +1,6 @@
 import json
 import re
+import sys
 import threading
 from pathlib import Path
 
@@ -104,6 +105,12 @@ def _execute_tool(tool_name: str, tool_args: dict, tool_map: dict) -> tuple:
     return output, None
 
 
+_CLEAR_PENDING_WORDS = frozenset({
+    "confirm", "cancel", "yes", "no", "y", "n",
+    "stop", "nevermind", "abort", "proceed", "continue",
+})
+
+
 def _requires_tool_call(command: str) -> bool:
     cmd = command.strip().lower()
     if not cmd:
@@ -129,6 +136,14 @@ def stream_agent(command: str,
     if session is None:
         session = SessionState()
     session.cancel_requested.clear()
+
+    cmd_lower = command.strip().lower()
+    if session.pending_command and cmd_lower not in _CLEAR_PENDING_WORDS:
+        if not (cmd_lower.startswith("con") or cmd_lower.startswith("can")):
+            stale = session.pending_command
+            session.pending_command = None
+            session.pending_target = "local"
+            print(f"[TRACE] stream_agent: auto-cleared stale pending {stale!r}", file=sys.stderr)
 
     llm = ChatOpenAI(
         model=config.model,
@@ -188,8 +203,11 @@ def stream_agent(command: str,
         messages.append(response)
 
         if hasattr(response, "tool_calls") and response.tool_calls:
+            tool_names = [tc["name"] for tc in response.tool_calls]
+            print(f"[TRACE] stream_agent: LLM called tools: {tool_names}", file=sys.stderr)
             for tc in response.tool_calls:
                 tool_name = tc["name"]
+                print(f"[TRACE] stream_agent: executing tool {tool_name}", file=sys.stderr)
                 tool_args = tc.get("args", {})
                 tool_call_id = tc.get("id", "") if isinstance(tc, dict) else tc.id if hasattr(tc, "id") else ""
 
@@ -201,9 +219,25 @@ def stream_agent(command: str,
                 yield ("tool_output", output)
                 last_tool_output = output
                 tool_was_called = True
+                if tool_name in ("confirm", "cancel"):
+                    print(f"[TRACE] stream_agent: {tool_name} tool returned: {output!r}", file=sys.stderr)
                 messages.append(ToolMessage(content=output, tool_call_id=tool_call_id))
 
+                if output.startswith("BLOCKED"):
+                    result = OrchestrationResult(
+                        command=command,
+                        actions=[Action(type=ActionType.CHAT, target="")],
+                        success=True,
+                        raw_response=output,
+                        tool_outputs=[output],
+                    )
+                    yield ("done", result)
+                    return
+
             continue
+
+        preview = (response.content or "")[:100].replace("\n", "\\n")
+        print(f"[TRACE] stream_agent: LLM returned chat-only: {preview!r}", file=sys.stderr)
 
         content = (response.content or "").strip()
         if content:

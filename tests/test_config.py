@@ -16,7 +16,7 @@ def test_constructor_overrides():
 
 def test_ssh_default():
     # The defaults for ssh_host/ssh_user come from os.environ at class
-    # definition time.  If a developer has ITSM_SSH_HOST in their .env/file
+    # definition time.  If a developer has OPS_SSH_HOST in their .env/file
     # the default will be non-empty.  Here we only assert fields that are
     # always hardcoded.
     c = Config()

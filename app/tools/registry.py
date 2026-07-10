@@ -1,4 +1,5 @@
 import subprocess
+import sys
 import time
 
 from pydantic import BaseModel
@@ -87,12 +88,14 @@ def make_tools(session: SessionState) -> list[Tool]:
         if _needs_confirmation(command):
             session.pending_command = command
             session.pending_target = "local"
+            print(f"[TRACE] tool_run_local BLOCKED: {command!r}", file=sys.stderr)
             return (
                 "BLOCKED: This command modifies the filesystem or system state. "
                 "Ask the user for explicit permission. "
                 "If they approve and type 'confirm', call the 'confirm' tool "
                 "(no arguments) to execute this command."
             )
+        print(f"[TRACE] tool_run_local EXECUTING: {command!r}", file=sys.stderr)
         return execute_local_safe(command)
 
     def tool_run_remote(command: str) -> str:
@@ -101,12 +104,14 @@ def make_tools(session: SessionState) -> list[Tool]:
         if _needs_confirmation(command):
             session.pending_command = command
             session.pending_target = "remote"
+            print(f"[TRACE] tool_run_remote BLOCKED: {command!r}", file=sys.stderr)
             return (
                 "BLOCKED on remote host: This command modifies the filesystem or "
                 "system state. Ask the user for explicit permission. "
                 "If they approve and type 'confirm', call the 'confirm' tool "
                 "(no arguments) to execute this command remotely."
             )
+        print(f"[TRACE] tool_run_remote EXECUTING: {command!r}", file=sys.stderr)
         return execute_remote(command)
 
     class _ConfirmInput(BaseModel):
@@ -118,12 +123,14 @@ def make_tools(session: SessionState) -> list[Tool]:
         if _needs_confirmation(command):
             session.pending_command = command
             session.pending_target = "vm"
+            print(f"[TRACE] tool_run_vm BLOCKED: {command!r}", file=sys.stderr)
             return (
                 "BLOCKED on VM: This command modifies the filesystem or system state. "
                 "Ask the user for explicit permission. "
                 "If they approve and type 'confirm', call the 'confirm' tool "
                 "(no arguments) to execute this command inside the VM."
             )
+        print(f"[TRACE] tool_run_vm EXECUTING: {command!r}", file=sys.stderr)
         return execute_vm(command, session)
 
     def tool_confirm() -> str:
@@ -134,14 +141,23 @@ def make_tools(session: SessionState) -> list[Tool]:
         session.pending_command = None
         session.pending_target = "local"
         if target == "remote":
-            return execute_remote(cmd)
-        if target == "vm":
-            return execute_vm(cmd, session)
-        return execute_local_safe(cmd)
+            result = execute_remote(cmd)
+        elif target == "vm":
+            result = execute_vm(cmd, session)
+        else:
+            result = execute_local_safe(cmd)
+        if result.startswith("Error:"):
+            return f"Command failed: {result}"
+        if result in ("(no output)", ""):
+            return f"Command executed successfully (no output): {cmd}"
+        return f"Command executed successfully:\n{result}"
 
     def tool_cancel() -> str:
+        cmd = session.pending_command
         session.pending_command = None
         session.pending_target = "local"
+        if cmd:
+            return f"Cancelled the pending command: {cmd}"
         return "Cancelled."
 
     class FileTransferInput(BaseModel):
@@ -208,8 +224,8 @@ def make_tools(session: SessionState) -> list[Tool]:
             name="cancel",
             func=tool_cancel,
             description=(
-                "Clear the pending blocked command after the user types 'cancel', "
-                "'no', 'stop', 'nevermind', or 'abort'. Takes no arguments."
+                "ONLY when the user explicitly says 'cancel', 'no', 'stop', 'nevermind', "
+                "or 'abort' to a blocked command. Do NOT call proactively. Takes no arguments."
             ),
             args_schema=_ConfirmInput,
         ),

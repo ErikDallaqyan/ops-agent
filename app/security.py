@@ -1,5 +1,6 @@
 import re
 import shlex
+import sys
 from pathlib import Path
 
 
@@ -75,6 +76,15 @@ def _command_is_destructive(command: str) -> bool:
         parts = shlex.split(command)
     except ValueError:
         return True
+    if not parts:
+        return False
+
+    while parts and re.match(r'^\w+=', parts[0]):
+        parts.pop(0)
+    if parts and parts[0] == "env":
+        parts.pop(0)
+        while parts and re.match(r'^\w+=', parts[0]):
+            parts.pop(0)
     if not parts:
         return False
     base = Path(parts[0]).name
@@ -164,34 +174,57 @@ def _has_chaining_outside_quotes(text: str) -> bool:
 
 def _needs_confirmation(command: str) -> bool:
     if "`" in command or "$(" in command:
+        _trace_needs_confirmation(command, True, "backtick/subshell")
         return True
 
     if _has_chaining_outside_quotes(command):
+        _trace_needs_confirmation(command, True, "chaining")
         return True
 
     try:
         parts = shlex.split(command)
     except ValueError:
+        _trace_needs_confirmation(command, True, "shlex-split-fail")
         return True
     if not parts:
+        _trace_needs_confirmation(command, False, "empty")
         return False
 
     for token in parts[1:]:
         if token in _SHELL_META_TOKENS and token != "|":
+            _trace_needs_confirmation(command, True, "meta-token")
             return True
         if re.match(r"^\d*[<>]", token):
+            _trace_needs_confirmation(command, True, "redirection")
             return True
 
     if "|" in command:
         segments = _split_pipeline(command)
         for segment in segments:
             if _command_is_destructive(segment):
+                _trace_needs_confirmation(command, True, f"pipeline-destructive-segment")
+                return True
+            try:
+                seg_parts = shlex.split(segment)
+            except ValueError:
+                _trace_needs_confirmation(command, True, "pipeline-shlex-fail")
+                return True
+            if seg_parts and Path(seg_parts[0]).name in _INTERPRETER_COMMANDS:
+                _trace_needs_confirmation(command, True, f"pipeline-interpreter:{seg_parts[0]}")
                 return True
             if re.search(r"(?<!\w)\d*[<>]", segment):
+                _trace_needs_confirmation(command, True, "pipeline-redirection")
                 return True
+        _trace_needs_confirmation(command, False, "pipeline-safe")
         return False
 
-    return _command_is_destructive(command)
+    result = _command_is_destructive(command)
+    _trace_needs_confirmation(command, result, "destructive-check")
+    return result
+
+
+def _trace_needs_confirmation(command: str, result: bool, reason: str) -> None:
+    print(f"[TRACE] _needs_confirmation({command!r}) -> {result} ({reason})", file=sys.stderr)
 
 
 def _looks_like_shell_command(text: str) -> bool:
